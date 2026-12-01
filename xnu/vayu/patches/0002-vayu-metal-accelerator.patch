@@ -1,0 +1,14 @@
+diff --git a/iokit/Kernel/hakios.gpu.cpp b/iokit/Kernel/hakios.gpu.cpp
+--- a/iokit/Kernel/hakios.gpu.cpp
++++ b/iokit/Kernel/hakios.gpu.cpp
+@@ -445,8 +445,10 @@
+ 	if (!gpu->start(provider)) {
+ 		gpu->detach(provider);
+ 		IOLog("HakiosGPU: the service did not start\n");
++	} else {
++		HakiosAcceleratorStart();
+ 	}
+ 	gpu->release();
+ }
+ 
+ /* ---- vayu_gpufb_test=1: the GPU fills a surface (iokit/Kernel/arm/SweetFramebuffer.cpp sweet_fb_vayu_gpu_test) ---- */
