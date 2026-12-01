@@ -9,6 +9,9 @@ on:
       keep_going:
         description: Pass -k to make (collect all compile errors in one run)
         default: "true"
+      runner:
+        description: GitHub Actions macOS runner label
+        default: "macos-15-intel"
 
 concurrency:
   group: xnu-ios27-vayu-${{ github.ref }}
@@ -29,7 +32,7 @@ env:
 
 jobs:
   build:
-    runs-on: macos-15
+    runs-on: ${{ inputs.runner || 'macos-15-intel' }}
     timeout-minutes: 150
     steps:
       - uses: actions/checkout@v4
@@ -131,7 +134,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: dxb/fakeroot
-          key: dxb-fakeroot-${{ env.DXB_SHA }}-${{ env.KDK_BUILD }}-${{ env.SCION_XNU_COMMIT }}-${{ env.KERNEL_CONFIG }}-v1
+          key: dxb-fakeroot-${{ runner.arch }}-${{ env.DXB_SHA }}-${{ env.KDK_BUILD }}-${{ env.SCION_XNU_COMMIT }}-${{ env.KERNEL_CONFIG }}-v1
 
       - name: Build XNU (VAYU, iOS target)
         working-directory: dxb
