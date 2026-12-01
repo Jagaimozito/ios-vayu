@@ -32,9 +32,10 @@ jobs:
           xcodebuild -version
           xcrun --sdk iphoneos --show-sdk-path
 
-      - name: Clone hackios-xnu-kernel-vayu
+      - name: Clone hackios-xnu-kernel-vayu and scion-kernel
         run: |
           git clone --depth 1 "$HAKIOS_VAYU_REPO" hackios-vayu
+          git clone --depth 1 https://github.com/Scion-Project/scion-kernel.git scion-kernel
 
       - name: Build Mesa 25.0.7 OSMesa with Adreno 640 freedreno (HakiosGPU)
         run: |
@@ -102,10 +103,38 @@ jobs:
           install_name_tool -id /usr/local/starbite/lib/libOSMesa.8.dylib \
             "$GITHUB_WORKSPACE/out/libOSMesa.8.dylib"
           codesign -f -s - "$GITHUB_WORKSPACE/out/libOSMesa.8.dylib"
-          ls -lh "$GITHUB_WORKSPACE/out/libOSMesa.8.dylib"
-          shasum -a 256 "$GITHUB_WORKSPACE/out/libOSMesa.8.dylib" | tee "$GITHUB_WORKSPACE/out/SHA256SUMS"
-          otool -L "$GITHUB_WORKSPACE/out/libOSMesa.8.dylib"
-          nm -gU "$GITHUB_WORKSPACE/out/libOSMesa.8.dylib" | grep -E 'OSMesaCreateContext|HakiosGPU|fd_drm' | head -n 20 || true
+
+          # Build matched libsbgl.dylib using hackios-vayu's newer Adreno 640 eagl.c (group_vibrant_on=2)
+          mkdir -p "$PWD/sbgl-gen"
+          nm -gU "$GITHUB_WORKSPACE/out/libOSMesa.8.dylib" | awk '$3 ~ /^_gl/ { print substr($3, 2) }' > "$PWD/sbgl-gen/exported-gl.txt"
+          SLOTS="$GITHUB_WORKSPACE/scion-kernel/tools/ios27/ca-gpu/hakios/eagl_slots.txt"
+          [ -f "$ROOT/userland/src/eagl_slots.txt" ] && SLOTS="$ROOT/userland/src/eagl_slots.txt"
+          python3 "$ROOT/userland/mkeagl.py" "$SLOTS" \
+            "$PWD/mesa-$VERSION/src/mapi/glapi/registry/gl.xml" \
+            "$PWD/sbgl-gen/exported-gl.txt" \
+            "$ROOT/userland/src/eagl.c" > "$PWD/sbgl-gen/eagl_gen.h"
+          xcrun --sdk iphoneos clang -arch arm64 -mios-version-min=16.0 -isysroot "$SDK" -O2 -Wall \
+            -Wno-frame-address -Wno-unused-but-set-variable -dynamiclib \
+            -install_name /usr/local/starbite/lib/libsbgl.dylib \
+            -I"$PWD/sbgl-gen" -I"$ROOT/userland/src" -I"$PWD/mesa-$VERSION/include" \
+            -framework CoreFoundation -framework IOKit -framework IOSurface -lobjc \
+            "$GITHUB_WORKSPACE/out/libOSMesa.8.dylib" \
+            "$ROOT/userland/src/eagl.c" "$ROOT/userland/src/gl_osmesa.c" \
+            -o "$GITHUB_WORKSPACE/out/libsbgl.dylib"
+          codesign -f -s - "$GITHUB_WORKSPACE/out/libsbgl.dylib"
+
+          # Build m.dylib (sbwall static wallpaper with constructor)
+          cat "$GITHUB_WORKSPACE/scion-kernel/tools/ios27/metal/sbwall.m" > "$PWD/sbwall_standalone.m"
+          printf '\n__attribute__((constructor))\nstatic void sbwall_ctor(void) { sbwall_start(); }\n' >> "$PWD/sbwall_standalone.m"
+          xcrun --sdk iphoneos clang -arch arm64 -mios-version-min=16.0 -isysroot "$SDK" -O2 -Wall \
+            -fobjc-arc -dynamiclib -install_name /usr/lib/m.dylib \
+            -framework Foundation -framework UIKit -framework QuartzCore -framework CoreGraphics \
+            "$PWD/sbwall_standalone.m" -o "$GITHUB_WORKSPACE/out/m.dylib"
+          codesign -f -s - "$GITHUB_WORKSPACE/out/m.dylib"
+
+          ls -lh "$GITHUB_WORKSPACE/out/"
+          shasum -a 256 "$GITHUB_WORKSPACE/out/"*.dylib | tee "$GITHUB_WORKSPACE/out/SHA256SUMS"
+          otool -L "$GITHUB_WORKSPACE/out/libOSMesa.8.dylib" "$GITHUB_WORKSPACE/out/libsbgl.dylib" "$GITHUB_WORKSPACE/out/m.dylib"
 
       - uses: actions/upload-artifact@v4
         with:
