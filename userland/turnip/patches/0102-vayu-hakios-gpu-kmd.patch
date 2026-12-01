@@ -1,7 +1,7 @@
 diff --git a/src/freedreno/vulkan/tu_knl_darwin.cc b/src/freedreno/vulkan/tu_knl_darwin.cc
 --- a/src/freedreno/vulkan/tu_knl_darwin.cc
 +++ b/src/freedreno/vulkan/tu_knl_darwin.cc
-@@ -343,10 +343,199 @@
+@@ -343,10 +343,219 @@
     uint64_t enqueued, reaped, pressure_waits;
  };
  
@@ -221,7 +221,7 @@ diff --git a/src/freedreno/vulkan/tu_knl_darwin.cc b/src/freedreno/vulkan/tu_knl
     size_t out_bytes = out_size;
     if (!dw.tunnel)
        return IOConnectCallStructMethod(dw.conn, method, in, in_size, out_size ? out : NULL,
-@@ -381,6 +570,22 @@
+@@ -381,6 +570,23 @@
  static VkResult
  dw_open_connection(struct tu_instance *instance)
  {
