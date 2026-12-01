@@ -56,6 +56,8 @@ if GUACAMOLE:
     FB_SIZE = 0x1200000
 elif VAYU:
     # POCO X3 Pro (vayu): CSOT 42_02_0b 1080x2400 panel, cont_splash_region@9c000000 size 0x02400000.
+    # vayu_adreno.c checks pe_arm_get_soc_base_phys() == 0x00400000ul to confirm real vayu hardware.
+    SOC_BASE = 0x00400000
     FB_W, FB_H, FB_STRIDE = 1080, 2400, 1080 * 4
     FB_SIZE = 0x2400000
 # Internal UFS host (ufshc@1d84000 "ufs_mem"); QEMU virt has none

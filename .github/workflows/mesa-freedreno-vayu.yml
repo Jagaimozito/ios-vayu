@@ -1,0 +1,114 @@
+name: mesa-freedreno-vayu
+
+on:
+  workflow_dispatch:
+    inputs:
+      runner:
+        description: GitHub Actions macOS runner label
+        default: "macos-15-intel"
+
+concurrency:
+  group: mesa-freedreno-vayu-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  HAKIOS_VAYU_REPO: https://github.com/nomorecoolnicknames/hackios-xnu-kernel-vayu.git
+
+jobs:
+  build:
+    runs-on: ${{ inputs.runner || 'macos-15-intel' }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install host deps and select Xcode
+        run: |
+          brew install bison flex ninja
+          XC=$(ls -d /Applications/Xcode_16*.app 2>/dev/null | sort -V | tail -1 || true)
+          [ -n "$XC" ] || XC=$(ls -d /Applications/Xcode*.app | sort -V | tail -1)
+          echo "Selected Xcode: $XC"
+          echo "DEVELOPER_DIR=$XC/Contents/Developer" >> "$GITHUB_ENV"
+          sudo xcode-select -s "$XC"
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-path
+
+      - name: Clone hackios-xnu-kernel-vayu
+        run: |
+          git clone --depth 1 "$HAKIOS_VAYU_REPO" hackios-vayu
+
+      - name: Build Mesa 25.0.7 OSMesa with Adreno 640 freedreno (HakiosGPU)
+        run: |
+          set -euo pipefail
+          ROOT="$GITHUB_WORKSPACE/hackios-vayu"
+          mkdir -p build/mesa-freedreno out
+          cd build/mesa-freedreno
+
+          VERSION=25.0.7
+          SHA256=592272df3cf01e85e7db300c449df5061092574d099da275d19e97ef0510f8a6
+          curl -fL --retry 3 -o mesa-$VERSION.tar.xz https://archive.mesa3d.org/mesa-$VERSION.tar.xz
+          echo "$SHA256  mesa-$VERSION.tar.xz" | shasum -a 256 -c --quiet
+          tar xJf mesa-$VERSION.tar.xz
+
+          for p in "$ROOT"/tools/mesa/*.patch; do
+            echo "Applying $(basename "$p")"
+            patch -s --no-backup-if-mismatch -d mesa-$VERSION -p1 < "$p"
+          done
+          cp -r "$ROOT/tools/mesa/hakios-drm" mesa-$VERSION/src/hakios-drm
+          cp -r "$ROOT/tools/mesa/air" mesa-$VERSION/src/compiler/air
+
+          python3 -m venv venv
+          venv/bin/pip -q install 'meson>=1.1,<1.6' mako pyyaml packaging
+          BISON_PREFIX=$(brew --prefix bison)
+          FLEX_PREFIX=$(brew --prefix flex)
+          export PATH="$BISON_PREFIX/bin:$FLEX_PREFIX/bin:$PWD/venv/bin:$PATH"
+
+          SDK=$(xcrun --sdk iphoneos --show-sdk-path)
+          CC=$(xcrun --sdk iphoneos -f clang)
+          CXX=$(xcrun --sdk iphoneos -f clang++)
+          cat > cross.ini <<INI
+          [binaries]
+          c = ['$CC', '-arch', 'arm64', '-isysroot', '$SDK', '-miphoneos-version-min=16.0']
+          cpp = ['$CXX', '-arch', 'arm64', '-isysroot', '$SDK', '-miphoneos-version-min=16.0']
+          objc = ['$CC', '-arch', 'arm64', '-isysroot', '$SDK', '-miphoneos-version-min=16.0']
+          ar = '$(xcrun --sdk iphoneos -f ar)'
+          ranlib = '$(xcrun --sdk iphoneos -f ranlib)'
+          strip = '$(xcrun --sdk iphoneos -f strip)'
+          pkg-config = 'false'
+
+          [host_machine]
+          system = 'darwin'
+          subsystem = 'ios'
+          cpu_family = 'aarch64'
+          cpu = 'arm64'
+          endian = 'little'
+
+          [properties]
+          needs_exe_wrapper = true
+          INI
+
+          meson setup build-freedreno mesa-$VERSION --cross-file cross.ini --wrap-mode=nofallback \
+            --prefix=/usr/local/starbite --libdir=lib --buildtype=release -Db_ndebug=true \
+            -Dplatforms= -Dgallium-drivers=softpipe,freedreno -Dfreedreno-kmds=msm -Dvulkan-drivers= \
+            -Dglx=disabled -Degl=disabled -Dgbm=disabled \
+            -Dosmesa=true -Dllvm=disabled -Dshared-glapi=enabled -Dgles1=disabled -Dgles2=enabled -Dopengl=true \
+            -Dzstd=disabled -Dxmlconfig=disabled -Dexpat=disabled -Dshader-cache=disabled -Dvalgrind=disabled \
+            -Dlibunwind=disabled -Dglvnd=disabled -Dvideo-codecs= -Dtools= -Dgallium-vdpau=disabled -Dgallium-va=disabled \
+            -Dgallium-xa=disabled -Dlmsensors=disabled -Dbuild-tests=false
+
+          ninja -C build-freedreno src/gallium/targets/osmesa/libOSMesa.8.dylib
+
+          xcrun --sdk iphoneos strip -x -o "$GITHUB_WORKSPACE/out/libOSMesa.8.dylib" \
+            build-freedreno/src/gallium/targets/osmesa/libOSMesa.8.dylib
+          install_name_tool -id /usr/local/starbite/lib/libOSMesa.8.dylib \
+            "$GITHUB_WORKSPACE/out/libOSMesa.8.dylib"
+          codesign -f -s - "$GITHUB_WORKSPACE/out/libOSMesa.8.dylib"
+          ls -lh "$GITHUB_WORKSPACE/out/libOSMesa.8.dylib"
+          shasum -a 256 "$GITHUB_WORKSPACE/out/libOSMesa.8.dylib" | tee "$GITHUB_WORKSPACE/out/SHA256SUMS"
+          otool -L "$GITHUB_WORKSPACE/out/libOSMesa.8.dylib"
+          nm -gU "$GITHUB_WORKSPACE/out/libOSMesa.8.dylib" | grep -E 'OSMesaCreateContext|HakiosGPU|fd_drm' | head -n 20 || true
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mesa-freedreno-vayu
+          path: out/
+          retention-days: 7
