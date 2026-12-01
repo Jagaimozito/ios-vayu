@@ -131,11 +131,13 @@ jobs:
             "$OV/usr/local/starbite/lib/libvulkan_freedreno.dylib"
           codesign -f -s - "$OV/usr/local/starbite/lib/libvulkan_freedreno.dylib"
 
-          # Build m.dylib (sbwall static wallpaper stand-in)
+          # Build m.dylib (sbwall static wallpaper stand-in with constructor)
           if [ -f scion-kernel/tools/ios27/metal/sbwall.m ]; then
+            cat scion-kernel/tools/ios27/metal/sbwall.m > "$RUNNER_TEMP/sbwall_standalone.m"
+            printf '\n__attribute__((constructor))\nstatic void sbwall_ctor(void) { sbwall_start(); }\n' >> "$RUNNER_TEMP/sbwall_standalone.m"
             $CC -fobjc-arc -dynamiclib -install_name /usr/lib/m.dylib \
               -framework Foundation -framework UIKit -framework QuartzCore -framework CoreGraphics \
-              scion-kernel/tools/ios27/metal/sbwall.m -o "$OV/usr/lib/m.dylib"
+              "$RUNNER_TEMP/sbwall_standalone.m" -o "$OV/usr/lib/m.dylib"
             codesign -f -s - "$OV/usr/lib/m.dylib"
           fi
 
