@@ -1,0 +1,247 @@
+diff --git a/src/freedreno/vulkan/tu_knl_darwin.cc b/src/freedreno/vulkan/tu_knl_darwin.cc
+--- a/src/freedreno/vulkan/tu_knl_darwin.cc
++++ b/src/freedreno/vulkan/tu_knl_darwin.cc
+@@ -343,10 +343,199 @@
+    uint64_t enqueued, reaped, pressure_waits;
+ };
+ 
++/* Vayu HakiosGPU (msm_drm over IOKit) adapter for Turnip's Darwin KMD. */
++enum {
++   HK_DRM_GEM_CLOSE      = 0x09,
++   HK_MSM_GET_PARAM      = 0x40,
++   HK_MSM_GEM_NEW        = 0x42,
++   HK_MSM_GEM_INFO       = 0x43,
++   HK_MSM_GEM_SUBMIT     = 0x46,
++   HK_MSM_WAIT_FENCE     = 0x47,
++   HK_MSM_INFO_GET_IOVA  = 1,
++   HK_MSM_SUBMIT_CMD_BUF = 1,
++};
++struct hk_timespec { int64_t sec, nsec; };
++struct hk_msm_param { uint32_t pipe, param; uint64_t value; uint32_t len, pad; };
++struct hk_msm_gem_new { uint64_t size; uint32_t flags, handle; };
++struct hk_msm_gem_info { uint32_t handle, info; uint64_t value; uint32_t len, pad; };
++struct hk_msm_submit_bo { uint32_t flags, handle; uint64_t presumed; };
++struct hk_msm_submit_cmd { uint32_t type, submit_idx, submit_offset, size, pad, nr_relocs; uint64_t relocs; };
++struct hk_msm_submit {
++   uint32_t flags, fence, nr_bos, nr_cmds;
++   uint64_t bos, cmds;
++   int32_t fence_fd;
++   uint32_t queueid;
++   uint64_t in_syncobjs, out_syncobjs;
++   uint32_t nr_in_syncobjs, nr_out_syncobjs, syncobj_stride, pad;
++};
++struct hk_msm_wait_fence { uint32_t fence, flags; struct hk_timespec timeout; uint32_t queueid; };
++struct hk_drm_gem_close { uint32_t handle, pad; };
++
++static bool dw_hakios_mode = false;
++static uint64_t dw_bo_iova_cache[8192];
++static uint64_t dw_bo_size_cache[8192];
++
++static kern_return_t
++hk_ioctl(uint32_t sel, void *data, size_t size)
++{
++   size_t out_bytes = size;
++   return IOConnectCallStructMethod(dw.conn, sel, data, size, data, &out_bytes);
++}
++
++static bool
++hk_param(uint32_t p, uint64_t *val)
++{
++   struct hk_msm_param req = { .pipe = 1, .param = p, .value = 0, .len = 0, .pad = 0 };
++   if (hk_ioctl(HK_MSM_GET_PARAM, &req, sizeof(req)) != KERN_SUCCESS)
++      return false;
++   *val = req.value;
++   return true;
++}
++
++static kern_return_t
++dw_call_hakios(uint32_t method, const void *in, size_t in_size, void *out, size_t out_size)
++{
++   (void)in_size;
++   (void)out_size;
++   switch (method) {
++   case NativeAdrenoMethodQuery: {
++      NativeAdrenoAbiParams *p = (NativeAdrenoAbiParams *)out;
++      memset(p, 0, sizeof(*p));
++      p->abi_version = NativeAdrenoAbiVersion;
++      p->input_bits = 32;
++      p->output_bits = 36;
++      p->flags = 0;
++      p->max_bo_bytes = 1ULL << NativeAdrenoAbiMaxBoBytesShift;
++      return KERN_SUCCESS;
++   }
++   case NativeAdrenoMethodGetDeviceInfo: {
++      NativeAdrenoAbiDeviceInfo *di = (NativeAdrenoAbiDeviceInfo *)out;
++      memset(di, 0, sizeof(*di));
++      uint64_t v = 0;
++      di->chip_id = hk_param(0x03, &v) ? (uint32_t)v : 0x06040001u;
++      di->gmem_bytes = hk_param(0x02, &v) ? (uint32_t)v : 0x100000u;
++      di->gmem_base = hk_param(0x06, &v) ? v : 0x100000ull;
++      di->uche_trap_base = hk_param(0x14, &v) ? v : 0x1fffffffff000ull;
++      di->va_start = hk_param(0x0e, &v) ? v : 0x10000000ull;
++      di->va_size = hk_param(0x0f, &v) ? v : 0xe0000000ull;
++      di->highest_bank_bit = hk_param(0x10, &v) ? (uint32_t)v : 15u;
++      di->ubwc_swizzle = hk_param(0x12, &v) ? (uint32_t)v : 6u;
++      di->macrotile_mode = hk_param(0x13, &v) ? (uint32_t)v : 0u;
++      di->ubwc_version = 2;
++      di->flags = 0; /* kernel assigns IOVA via BoMap (MSM_INFO_GET_IOVA) */
++      return KERN_SUCCESS;
++   }
++   case NativeAdrenoMethodBoAlloc: {
++      const NativeAdrenoAbiBoAlloc *req = (const NativeAdrenoAbiBoAlloc *)in;
++      NativeAdrenoAbiBoAllocReply *rep = (NativeAdrenoAbiBoAllocReply *)out;
++      struct hk_msm_gem_new g = { .size = req->bytes, .flags = 0, .handle = 0 };
++      kern_return_t kr = hk_ioctl(HK_MSM_GEM_NEW, &g, sizeof(g));
++      if (kr != KERN_SUCCESS)
++         return kr;
++      if (g.handle < 8192) {
++         dw_bo_size_cache[g.handle] = req->bytes;
++         dw_bo_iova_cache[g.handle] = 0;
++      }
++      rep->handle = g.handle;
++      return KERN_SUCCESS;
++   }
++   case NativeAdrenoMethodBoMap: {
++      const NativeAdrenoAbiBoMap *req = (const NativeAdrenoAbiBoMap *)in;
++      NativeAdrenoAbiBoMapReply *rep = (NativeAdrenoAbiBoMapReply *)out;
++      struct hk_msm_gem_info gi = { .handle = (uint32_t)req->handle, .info = HK_MSM_INFO_GET_IOVA, .value = 0, .len = 0, .pad = 0 };
++      kern_return_t kr = hk_ioctl(HK_MSM_GEM_INFO, &gi, sizeof(gi));
++      if (kr != KERN_SUCCESS)
++         return kr;
++      if (req->handle < 8192)
++         dw_bo_iova_cache[req->handle] = gi.value;
++      rep->iova = gi.value;
++      return KERN_SUCCESS;
++   }
++   case NativeAdrenoMethodBoCpuMap: {
++      const NativeAdrenoAbiBoCpuMap *req = (const NativeAdrenoAbiBoCpuMap *)in;
++      NativeAdrenoAbiBoCpuMapReply *rep = (NativeAdrenoAbiBoCpuMapReply *)out;
++      rep->token = (uint32_t)req->handle;
++      rep->reserved = 0;
++      rep->bytes = req->handle < 8192 ? dw_bo_size_cache[req->handle] : 0;
++      return KERN_SUCCESS;
++   }
++   case NativeAdrenoMethodBoCpuUnmap:
++      return KERN_SUCCESS;
++   case NativeAdrenoMethodBoFree: {
++      const NativeAdrenoAbiBoFree *req = (const NativeAdrenoAbiBoFree *)in;
++      struct hk_drm_gem_close cl = { .handle = (uint32_t)req->handle, .pad = 0 };
++      if (req->handle < 8192) {
++         dw_bo_iova_cache[req->handle] = 0;
++         dw_bo_size_cache[req->handle] = 0;
++      }
++      return hk_ioctl(HK_DRM_GEM_CLOSE, &cl, sizeof(cl));
++   }
++   case NativeAdrenoMethodSubmit: {
++      const NativeAdrenoAbiSubmit *req = (const NativeAdrenoAbiSubmit *)in;
++      NativeAdrenoAbiSubmitReply *rep = (NativeAdrenoAbiSubmitReply *)out;
++      struct hk_msm_submit_bo bos[NativeAdrenoAbiMaxBuffers];
++      struct hk_msm_submit_cmd cmds[NativeAdrenoAbiMaxBuffers];
++      uint32_t n = req->buffer_count;
++      if (n == 0 || n > NativeAdrenoAbiMaxBuffers)
++         return kIOReturnBadArgument;
++      for (uint32_t i = 0; i < n; i++) {
++         uint32_t h = (uint32_t)req->buffers[i].handle;
++         uint64_t base = h < 8192 ? dw_bo_iova_cache[h] : 0;
++         if (!base) {
++            struct hk_msm_gem_info gi = { .handle = h, .info = HK_MSM_INFO_GET_IOVA, .value = 0, .len = 0, .pad = 0 };
++            if (hk_ioctl(HK_MSM_GEM_INFO, &gi, sizeof(gi)) == KERN_SUCCESS)
++               base = gi.value;
++         }
++         uint32_t off = (req->buffers[i].iova >= base) ? (uint32_t)(req->buffers[i].iova - base) : 0;
++         bos[i].flags = 0;
++         bos[i].handle = h;
++         bos[i].presumed = base;
++         cmds[i].type = HK_MSM_SUBMIT_CMD_BUF;
++         cmds[i].submit_idx = i;
++         cmds[i].submit_offset = off;
++         cmds[i].size = (uint32_t)req->buffers[i].bytes;
++         cmds[i].pad = 0;
++         cmds[i].nr_relocs = 0;
++         cmds[i].relocs = 0;
++      }
++      struct hk_msm_submit sub;
++      memset(&sub, 0, sizeof(sub));
++      sub.flags = 1; /* MSM_PIPE_3D0 */
++      sub.nr_bos = n;
++      sub.nr_cmds = n;
++      sub.bos = (uint64_t)(uintptr_t)bos;
++      sub.cmds = (uint64_t)(uintptr_t)cmds;
++      sub.fence_fd = -1;
++      kern_return_t kr = hk_ioctl(HK_MSM_GEM_SUBMIT, &sub, sizeof(sub));
++      if (kr != KERN_SUCCESS)
++         return kr;
++      rep->fence = sub.fence;
++      return KERN_SUCCESS;
++   }
++   case NativeAdrenoMethodWaitFence: {
++      const NativeAdrenoAbiWaitFence *req = (const NativeAdrenoAbiWaitFence *)in;
++      struct hk_msm_wait_fence wf;
++      memset(&wf, 0, sizeof(wf));
++      wf.fence = (uint32_t)req->fence;
++      if (req->timeout_ns > 0) {
++         struct timespec ts;
++         clock_gettime(CLOCK_MONOTONIC, &ts);
++         uint64_t add_s = req->timeout_ns / 1000000000ULL;
++         uint64_t add_ns = req->timeout_ns % 1000000000ULL;
++         wf.timeout.sec = ts.tv_sec + (int64_t)add_s + ((ts.tv_nsec + (int64_t)add_ns) / 1000000000LL);
++         wf.timeout.nsec = (ts.tv_nsec + (int64_t)add_ns) % 1000000000LL;
++      }
++      return hk_ioctl(HK_MSM_WAIT_FENCE, &wf, sizeof(wf));
++   }
++   case NativeAdrenoMethodGetTimestamp: {
++      NativeAdrenoAbiTimestamp *rep = (NativeAdrenoAbiTimestamp *)out;
++      uint64_t v = 0;
++      hk_param(0x05, &v);
++      rep->ticks = v;
++      return KERN_SUCCESS;
++   }
++   case NativeAdrenoMethodGetStatus: {
++      NativeAdrenoAbiStatus *rep = (NativeAdrenoAbiStatus *)out;
++      rep->faults = 0;
++      rep->suspends = 0;
++      return KERN_SUCCESS;
++   }
++   case NativeAdrenoMethodSetMetadata:
++   case NativeAdrenoMethodGetMetadata:
++   case NativeAdrenoMethodCreateQueue:
++   case NativeAdrenoMethodCloseQueue:
++      return KERN_SUCCESS;
++   default:
++      return kIOReturnUnsupported;
++   }
++}
++
+ static kern_return_t
+ dw_call(uint32_t method, const void *in, size_t in_size, void *out,
+         size_t out_size)
+ {
++   if (dw_hakios_mode)
++      return dw_call_hakios(method, in, in_size, out, out_size);
+    size_t out_bytes = out_size;
+    if (!dw.tunnel)
+       return IOConnectCallStructMethod(dw.conn, method, in, in_size, out_size ? out : NULL,
+@@ -381,6 +570,22 @@
+ static VkResult
+ dw_open_connection(struct tu_instance *instance)
+ {
++   /* First check for vayu's HakiosGPU IOKit service (msm_drm ABI over IOConnectCallStructMethod). */
++   io_service_t hk_svc = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("HakiosGPU"));
++   if (hk_svc) {
++      kern_return_t kr = IOServiceOpen(hk_svc, mach_task_self(), 0, &dw.conn);
++      IOObjectRelease(hk_svc);
++      if (kr == KERN_SUCCESS) {
++         dw_hakios_mode = true;
++         dw.tunnel = false;
++         dw_call(NativeAdrenoMethodQuery, NULL, 0, &dw.params, sizeof(dw.params));
++         dw_call(NativeAdrenoMethodGetDeviceInfo, NULL, 0, &dw.info, sizeof(dw.info));
++         dw.open = true;
++         dw.inflight_count = 0;
++         dw.last_fence = 0;
++         return VK_SUCCESS;
++      }
++   }
++   dw_hakios_mode = false;
+    /* TU_DARWIN_SERVICE names the IOKit service (default: the AGX accelerator the original Metal discovery finds), TU_DARWIN_OPEN_TYPE its open
+     * type (default 0x4147, the type the driver serves to the plugin). NativeAdrenoGpuPublished with type 0 is the unsandboxed direct form. */
+    const char *service_name = getenv("TU_DARWIN_SERVICE");

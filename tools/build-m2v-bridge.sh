@@ -15,7 +15,7 @@ W=${METAL_WORK:-$(dirname "$ROOT")/metal-work}
 SRC=$W/metal2vulkan
 OUT=$W/m2v-bridge
 target=${1:-ios}
-export PATH=/opt/homebrew/opt/rustup/bin:$PATH
+export PATH="$(brew --prefix rustup 2>/dev/null || echo /opt/homebrew/opt/rustup)/bin:$HOME/.cargo/bin:$PATH"
 if [ ! -d "$SRC/crates" ]; then
 	git init -q "$SRC"
 	git -C "$SRC" fetch -q --depth 1 https://github.com/steelbrain/metal2vulkan.git 720ef1ce9ae2a2068999a8675717418b9416283e
@@ -23,7 +23,7 @@ if [ ! -d "$SRC/crates" ]; then
 	for p in "$ROOT"/userland/metal2/bridge/patches/*.patch; do git -C "$SRC" apply "$p"; done
 fi
 mkdir -p "$OUT"
-LLVM_AS=/opt/homebrew/opt/llvm/bin/llvm-as
+LLVM_AS="$(brew --prefix llvm 2>/dev/null || echo /opt/homebrew/opt/llvm)/bin/llvm-as"
 "$LLVM_AS" -o "$OUT/runtime_examples.air" "$SRC/crates/metal2vulkan-validation/fixtures/public/examples/runtime_examples.ll"
 "$LLVM_AS" -o "$OUT/function_constant.air" "$SRC/crates/metal2vulkan-validation/fixtures/public/kernel_function_constant_gate_fold.ll"
 cat > "$OUT/Cargo.toml" <<EOT

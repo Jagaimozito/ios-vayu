@@ -313,3 +313,9 @@ static io_service_t wait_for_redwood_gpu(long patience, long *waited)
 	return device;
 }
 @end
+
+/* Alias for vayu's HakiosAccelerator (MetalPluginName=HakiosMetal, MetalPluginClassName=HakiosMetalDevice). */
+@interface HakiosMetalDevice : SweetMTL2Device
+@end
+@implementation HakiosMetalDevice
+@end

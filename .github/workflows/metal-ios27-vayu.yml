@@ -1,0 +1,94 @@
+name: metal-ios27-vayu
+
+on:
+  workflow_dispatch:
+    inputs:
+      runner:
+        description: GitHub Actions macOS runner label
+        default: "macos-15-intel"
+
+concurrency:
+  group: metal-ios27-vayu-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ${{ inputs.runner || 'macos-15-intel' }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install host deps, LLVM, Rust 1.98.0, and select Xcode
+        run: |
+          brew install bison flex ninja glslang llvm rustup
+          XC=$(ls -d /Applications/Xcode_16*.app 2>/dev/null | sort -V | tail -1 || true)
+          [ -n "$XC" ] || XC=$(ls -d /Applications/Xcode*.app | sort -V | tail -1)
+          echo "Selected Xcode: $XC"
+          echo "DEVELOPER_DIR=$XC/Contents/Developer" >> "$GITHUB_ENV"
+          sudo xcode-select -s "$XC"
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-path
+
+          RUSTUP_BIN="$(brew --prefix rustup)/bin"
+          BISON_BIN="$(brew --prefix bison)/bin"
+          FLEX_BIN="$(brew --prefix flex)/bin"
+          LLVM_BIN="$(brew --prefix llvm)/bin"
+          echo "$RUSTUP_BIN" >> "$GITHUB_PATH"
+          echo "$BISON_BIN" >> "$GITHUB_PATH"
+          echo "$FLEX_BIN" >> "$GITHUB_PATH"
+          echo "$LLVM_BIN" >> "$GITHUB_PATH"
+          export PATH="$RUSTUP_BIN:$BISON_BIN:$FLEX_BIN:$LLVM_BIN:$PATH"
+
+          rustup toolchain install 1.98.0 --profile minimal
+          rustup target add aarch64-apple-ios --toolchain 1.98.0
+          rustc +1.98.0 --version
+          llvm-as --version
+
+      - name: Build Turnip (Adreno 640 Vulkan with HakiosGPU KMD)
+        run: |
+          set -euo pipefail
+          METAL_WORK="$RUNNER_TEMP/metal-work" sh tools/build-turnip-ios.sh ios
+
+      - name: Build metal2vulkan native bridge (Rust)
+        run: |
+          set -euo pipefail
+          METAL_WORK="$RUNNER_TEMP/metal-work" sh tools/build-m2v-bridge.sh ios
+
+      - name: Build HakiosMetal.bundle (SweetMetal2 + metal2vulkan + Turnip)
+        run: |
+          set -euo pipefail
+          METAL_WORK="$RUNNER_TEMP/metal-work" sh userland/metal2/build.sh
+
+          OUT="$GITHUB_WORKSPACE/metal-out"
+          HB="$OUT/HakiosMetal.bundle"
+          mkdir -p "$HB"
+          cp userland/metal2/out/SweetMetal2.bundle/SweetMetal2 "$HB/HakiosMetal"
+          cp userland/metal2/out/SweetMetal2.bundle/libvulkan_freedreno.dylib "$HB/libvulkan_freedreno.dylib"
+          cat > "$HB/Info.plist" <<'PLIST'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+          	<key>CFBundleExecutable</key><string>HakiosMetal</string>
+          	<key>CFBundleIdentifier</key><string>org.iosonpixel.HakiosMetal</string>
+          	<key>CFBundleName</key><string>HakiosMetal</string>
+          	<key>CFBundlePackageType</key><string>BNDL</string>
+          	<key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+          	<key>CFBundleShortVersionString</key><string>0.1</string>
+          	<key>CFBundleVersion</key><string>1</string>
+          	<key>NSPrincipalClass</key><string>HakiosMetalDevice</string>
+          </dict>
+          </plist>
+          PLIST
+          codesign -f -s - "$HB/libvulkan_freedreno.dylib"
+          codesign -f -s - "$HB"
+
+          cp userland/metal2/out/m2vtest "$OUT/m2vtest"
+          ls -lh "$HB" "$OUT"
+          shasum -a 256 "$HB/HakiosMetal" "$HB/libvulkan_freedreno.dylib" "$OUT/m2vtest" | tee "$OUT/SHA256SUMS"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: metal-ios27-vayu
+          path: metal-out/
+          retention-days: 7
