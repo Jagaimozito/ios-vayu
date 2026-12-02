@@ -1,12 +1,13 @@
 diff --git a/src/freedreno/vulkan/tu_knl_darwin.cc b/src/freedreno/vulkan/tu_knl_darwin.cc
 --- a/src/freedreno/vulkan/tu_knl_darwin.cc
 +++ b/src/freedreno/vulkan/tu_knl_darwin.cc
-@@ -343,10 +343,269 @@
+@@ -343,10 +343,339 @@
     uint64_t enqueued, reaped, pressure_waits;
  };
  
 +/* Vayu HakiosGPU (msm_drm over IOKit) adapter for Turnip's Darwin KMD. */
 +#include <dlfcn.h>
++#include <pthread.h>
 +enum {
 +   HK_DRM_GEM_CLOSE      = 0x09,
 +   HK_MSM_GET_PARAM      = 0x40,
@@ -49,6 +50,45 @@ diff --git a/src/freedreno/vulkan/tu_knl_darwin.cc b/src/freedreno/vulkan/tu_knl
 +static bool dw_hakios_mode = false;
 +static uint64_t dw_bo_iova_cache[8193];
 +static uint64_t dw_bo_size_cache[8193];
++static pthread_mutex_t dw_surf_mtx = PTHREAD_MUTEX_INITIALIZER;
++struct dw_surf_entry { uint32_t handle, sid; };
++static struct dw_surf_entry dw_surf_table[128];
++
++static void
++dw_surf_register(uint32_t handle, uint32_t sid)
++{
++   if (!handle || !sid) return;
++   pthread_mutex_lock(&dw_surf_mtx);
++   int free_idx = -1;
++   for (int i = 0; i < 128; i++) {
++      if (dw_surf_table[i].handle == handle) {
++         dw_surf_table[i].sid = sid;
++         pthread_mutex_unlock(&dw_surf_mtx);
++         return;
++      }
++      if (free_idx < 0 && dw_surf_table[i].handle == 0)
++         free_idx = i;
++   }
++   if (free_idx >= 0) {
++      dw_surf_table[free_idx].handle = handle;
++      dw_surf_table[free_idx].sid = sid;
++   }
++   pthread_mutex_unlock(&dw_surf_mtx);
++}
++
++static void
++dw_surf_unregister(uint32_t handle)
++{
++   if (!handle) return;
++   pthread_mutex_lock(&dw_surf_mtx);
++   for (int i = 0; i < 128; i++) {
++      if (dw_surf_table[i].handle == handle) {
++         dw_surf_table[i].handle = 0;
++         dw_surf_table[i].sid = 0;
++      }
++   }
++   pthread_mutex_unlock(&dw_surf_mtx);
++}
 +
 +static kern_return_t
 +hk_ioctl(uint32_t sel, void *data, size_t size)
@@ -107,7 +147,7 @@ diff --git a/src/freedreno/vulkan/tu_knl_darwin.cc b/src/freedreno/vulkan/tu_knl
 +      kern_return_t kr = hk_ioctl(HK_MSM_GEM_NEW, &g, sizeof(g));
 +      if (kr != KERN_SUCCESS)
 +         return kr;
-+      if (g.handle < 8192) {
++      if (g.handle <= 8192) {
 +         dw_bo_size_cache[g.handle] = req->bytes;
 +         dw_bo_iova_cache[g.handle] = 0;
 +      }
@@ -144,10 +184,11 @@ diff --git a/src/freedreno/vulkan/tu_knl_darwin.cc b/src/freedreno/vulkan/tu_knl
 +      kern_return_t kr = hk_ioctl(HK_HAKIOS_SURFACE, &hs, sizeof(hs));
 +      if (kr != KERN_SUCCESS || !hs.handle)
 +         return kr != KERN_SUCCESS ? kr : kIOReturnNoMemory;
-+      if (hs.handle < 8192) {
++      if (hs.handle <= 8192) {
 +         dw_bo_size_cache[hs.handle] = req->bytes;
 +         dw_bo_iova_cache[hs.handle] = 0;
 +      }
++      dw_surf_register(hs.handle, sid);
 +      rep->handle = hs.handle;
 +      return KERN_SUCCESS;
 +   }
@@ -158,7 +199,7 @@ diff --git a/src/freedreno/vulkan/tu_knl_darwin.cc b/src/freedreno/vulkan/tu_knl
 +      kern_return_t kr = hk_ioctl(HK_MSM_GEM_INFO, &gi, sizeof(gi));
 +      if (kr != KERN_SUCCESS)
 +         return kr;
-+      if (req->handle < 8192)
++      if (req->handle <= 8192)
 +         dw_bo_iova_cache[req->handle] = gi.value;
 +      rep->iova = gi.value;
 +      return KERN_SUCCESS;
@@ -168,7 +209,7 @@ diff --git a/src/freedreno/vulkan/tu_knl_darwin.cc b/src/freedreno/vulkan/tu_knl
 +      NativeAdrenoAbiBoCpuMapReply *rep = (NativeAdrenoAbiBoCpuMapReply *)out;
 +      rep->token = (uint32_t)req->handle;
 +      rep->reserved = 0;
-+      rep->bytes = req->handle < 8192 ? dw_bo_size_cache[req->handle] : 0;
++      rep->bytes = req->handle <= 8192 ? dw_bo_size_cache[req->handle] : 0;
 +      return KERN_SUCCESS;
 +   }
 +   case NativeAdrenoMethodBoCpuUnmap:
@@ -176,7 +217,8 @@ diff --git a/src/freedreno/vulkan/tu_knl_darwin.cc b/src/freedreno/vulkan/tu_knl
 +   case NativeAdrenoMethodBoFree: {
 +      const NativeAdrenoAbiBoFree *req = (const NativeAdrenoAbiBoFree *)in;
 +      struct hk_drm_gem_close cl = { .handle = (uint32_t)req->handle, .pad = 0 };
-+      if (req->handle < 8192) {
++      dw_surf_unregister((uint32_t)req->handle);
++      if (req->handle <= 8192) {
 +         dw_bo_iova_cache[req->handle] = 0;
 +         dw_bo_size_cache[req->handle] = 0;
 +      }
@@ -185,14 +227,14 @@ diff --git a/src/freedreno/vulkan/tu_knl_darwin.cc b/src/freedreno/vulkan/tu_knl
 +   case NativeAdrenoMethodSubmit: {
 +      const NativeAdrenoAbiSubmit *req = (const NativeAdrenoAbiSubmit *)in;
 +      NativeAdrenoAbiSubmitReply *rep = (NativeAdrenoAbiSubmitReply *)out;
-+      struct hk_msm_submit_bo bos[NativeAdrenoAbiMaxBuffers];
++      struct hk_msm_submit_bo bos[NativeAdrenoAbiMaxBuffers + 16];
 +      struct hk_msm_submit_cmd cmds[NativeAdrenoAbiMaxBuffers];
 +      uint32_t n = req->buffer_count;
 +      if (n == 0 || n > NativeAdrenoAbiMaxBuffers)
 +         return kIOReturnBadArgument;
 +      for (uint32_t i = 0; i < n; i++) {
 +         uint32_t h = (uint32_t)req->buffers[i].handle;
-+         uint64_t base = h < 8192 ? dw_bo_iova_cache[h] : 0;
++         uint64_t base = h <= 8192 ? dw_bo_iova_cache[h] : 0;
 +         if (!base) {
 +            struct hk_msm_gem_info gi = { .handle = h, .info = HK_MSM_INFO_GET_IOVA, .value = 0, .len = 0, .pad = 0 };
 +            if (hk_ioctl(HK_MSM_GEM_INFO, &gi, sizeof(gi)) == KERN_SUCCESS)
@@ -210,10 +252,38 @@ diff --git a/src/freedreno/vulkan/tu_knl_darwin.cc b/src/freedreno/vulkan/tu_knl
 +         cmds[i].nr_relocs = 0;
 +         cmds[i].relocs = 0;
 +      }
++      uint32_t nr_bos = n;
++      typedef uint32_t (*written_fn)(uint32_t *, uint32_t);
++      static written_fn copy_written = NULL;
++      if (!copy_written)
++         copy_written = (written_fn)dlsym(RTLD_DEFAULT, "hakios_copy_written_surfaces");
++      uint32_t sids[16];
++      uint32_t nsids = copy_written ? copy_written(sids, 16) : 0;
++      if (nsids > 0) {
++         pthread_mutex_lock(&dw_surf_mtx);
++         for (uint32_t s = 0; s < nsids && nr_bos < NativeAdrenoAbiMaxBuffers + 16; s++) {
++            for (int i = 0; i < 128 && nr_bos < NativeAdrenoAbiMaxBuffers + 16; i++) {
++               uint32_t h = dw_surf_table[i].handle;
++               if (!h || dw_surf_table[i].sid != sids[s])
++                  continue;
++               bool dup = false;
++               for (uint32_t k = 0; k < nr_bos; k++) {
++                  if (bos[k].handle == h) { dup = true; break; }
++               }
++               if (!dup) {
++                  bos[nr_bos].flags = 0;
++                  bos[nr_bos].handle = h;
++                  bos[nr_bos].presumed = h <= 8192 ? dw_bo_iova_cache[h] : 0;
++                  nr_bos++;
++               }
++            }
++         }
++         pthread_mutex_unlock(&dw_surf_mtx);
++      }
 +      struct hk_msm_submit sub;
 +      memset(&sub, 0, sizeof(sub));
 +      sub.flags = 1; /* MSM_PIPE_3D0 */
-+      sub.nr_bos = n;
++      sub.nr_bos = nr_bos;
 +      sub.nr_cmds = n;
 +      sub.bos = (uint64_t)(uintptr_t)bos;
 +      sub.cmds = (uint64_t)(uintptr_t)cmds;
@@ -271,7 +341,7 @@ diff --git a/src/freedreno/vulkan/tu_knl_darwin.cc b/src/freedreno/vulkan/tu_knl
     size_t out_bytes = out_size;
     if (!dw.tunnel)
        return IOConnectCallStructMethod(dw.conn, method, in, in_size, out_size ? out : NULL,
-@@ -381,6 +621,23 @@
+@@ -381,6 +710,23 @@
  static VkResult
  dw_open_connection(struct tu_instance *instance)
  {
@@ -295,7 +365,7 @@ diff --git a/src/freedreno/vulkan/tu_knl_darwin.cc b/src/freedreno/vulkan/tu_knl
     /* TU_DARWIN_SERVICE names the IOKit service (default: the AGX accelerator the original Metal discovery finds), TU_DARWIN_OPEN_TYPE its open
      * type (default 0x4147, the type the driver serves to the plugin). NativeAdrenoGpuPublished with type 0 is the unsandboxed direct form. */
     const char *service_name = getenv("TU_DARWIN_SERVICE");
-@@ -502,6 +759,7 @@
+@@ -502,6 +848,7 @@
  darwin_allocate_iova(struct tu_device *dev, uint64_t size, uint64_t client_iova,
                       enum tu_bo_alloc_flags flags, uint64_t *iova)
  {
@@ -303,7 +373,7 @@ diff --git a/src/freedreno/vulkan/tu_knl_darwin.cc b/src/freedreno/vulkan/tu_knl
     *iova = 0;
     mtx_lock(&dev->vma_mutex);
     if (flags & TU_BO_ALLOC_REPLAYABLE) {
-@@ -528,6 +786,7 @@
+@@ -528,6 +875,7 @@
  static void
  darwin_free_iova(struct tu_device *dev, uint64_t iova, uint64_t size)
  {
@@ -311,7 +381,7 @@ diff --git a/src/freedreno/vulkan/tu_knl_darwin.cc b/src/freedreno/vulkan/tu_knl
     mtx_lock(&dev->vma_mutex);
     util_vma_heap_free(&dev->vma, iova, size);
     mtx_unlock(&dev->vma_mutex);
-@@ -654,7 +913,9 @@
+@@ -654,7 +1002,9 @@
     NativeAdrenoAbiBoMapReply mapped = {};
     kr = dw_call(NativeAdrenoMethodBoMap, &map, sizeof(map), &mapped, sizeof(mapped));
     if (kr != KERN_SUCCESS) {
@@ -321,7 +391,7 @@ diff --git a/src/freedreno/vulkan/tu_knl_darwin.cc b/src/freedreno/vulkan/tu_knl
 +      iova = mapped.iova;
  
     uint32_t gem_handle = (uint32_t)reply.handle;
-@@ -712,7 +973,9 @@
+@@ -712,7 +1062,9 @@
     NativeAdrenoAbiBoMapReply mapped = {};
     kr = dw_call(NativeAdrenoMethodBoMap, &map, sizeof(map), &mapped, sizeof(mapped));
     if (kr != KERN_SUCCESS) {

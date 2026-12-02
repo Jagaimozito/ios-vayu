@@ -219,7 +219,7 @@ static io_service_t wait_for_redwood_gpu(long patience, long *waited)
 		setenv("METAL2VULKAN_LOG_PIPELINES", "1", 0);
 		/* iOS 27 Liquid Glass & performance defaults (overridable via /var/local/mtl2-env) */
 		setenv("SWEET_MTL2_DEXR", "1", 0);
-		setenv("SWEET_MTL2_FLUSH", "2", 0);
+		setenv("SWEET_MTL2_FLUSH", "1", 0);
 		/* debugging: KEY=VALUE lines of /var/local/mtl2-env into this process's environment */
 		if (FILE *ef = fopen("/var/local/mtl2-env", "r")) {
 			char line[256];

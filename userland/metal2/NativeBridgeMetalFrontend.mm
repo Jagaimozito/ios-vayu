@@ -235,6 +235,41 @@ extern "C" __attribute__((visibility("default"), used))
 uint32_t hakios_lookup_import_surface(void *base) {
  return (base && base == gHakiosImportBase) ? gHakiosImportSid : 0;
 }
+static std::mutex gHakiosWrittenLock;
+static std::unordered_map<uint32_t,uint32_t> gHakiosWrittenSids;
+static void hakiosNoteWrittenSids(const std::vector<uint32_t> &sids,bool add) {
+ if(sids.empty())return;
+ std::lock_guard<std::mutex> lock(gHakiosWrittenLock);
+ for(uint32_t sid:sids) {
+  if(!sid)continue;
+  if(add){gHakiosWrittenSids[sid]++;}
+  else {
+   auto it=gHakiosWrittenSids.find(sid);
+   if(it!=gHakiosWrittenSids.end()){if(--it->second==0)gHakiosWrittenSids.erase(it);}
+  }
+ }
+}
+extern "C" __attribute__((visibility("default"), used))
+uint32_t hakios_copy_written_surfaces(uint32_t *out,uint32_t cap) {
+ if(!out || !cap)return 0;
+ std::lock_guard<std::mutex> lock(gHakiosWrittenLock);
+ uint32_t n=0;
+ for(const auto &kv:gHakiosWrittenSids) {
+  if(n>=cap)break;
+  if(kv.first && kv.second)out[n++]=kv.first;
+ }
+ return n;
+}
+static dispatch_semaphore_t inFlightSemaphore() {
+ static dispatch_semaphore_t sem;
+ static dispatch_once_t once;
+ dispatch_once(&once,^{
+  int limit=(strcmp(getprogname(),"backboardd")==0)?2:0;
+  if(const char *e=getenv("SWEET_MTL2_MAX_INFLIGHT"))limit=atoi(e);
+  if(limit>0)sem=dispatch_semaphore_create(limit);
+ });
+ return sem;
+}
 static NBBuffer *surfaceBuffer(IOSurfaceRef surface,void *base,size_t bytes) {
  struct Key {uint64_t identity,address,bytes;};
  const Key value={IOSurfaceGetID(surface),(uintptr_t)base,bytes};
@@ -973,11 +1008,13 @@ static void notified(void *context,uint64_t value) {
 @property(atomic) uint64_t statLocations;
 @end
 @interface NBCommandBuffer : NBObject {
-@public
- EncodedWork encodedWork;   // the command buffer's single encoder thread, not global counter deltas
- uint64_t createdUs;
- uint32_t passLogID,passLogEncoders;   // PassLog.h: its window and number (0: not logged), encoders so far
-}
+ @public
+  EncodedWork encodedWork;   // the command buffer's single encoder thread, not global counter deltas
+  uint64_t createdUs;
+  uint32_t passLogID,passLogEncoders;   // PassLog.h: its window and number (0: not logged), encoders so far
+  std::vector<uint32_t> trackedWrittenSids;
+  bool holdsInFlightSlot;
+ }
 @property(nonatomic) NmbCommandBuffer *handle;
 @property(nonatomic,strong) NBQueue *queue;
 @property(atomic,copy) NSString *encodeFailure;
@@ -1762,6 +1799,8 @@ static void sweetEncodeTurns(NBCommandBuffer *commandBuffer) {
 // After completion (or a refusal): invalidate the CPU's view of GPU-written imported surfaces, then completed handlers, once.
 - (void)finish {
  if(!self.failedLocally)flushSurfaces(_writtenSurfaces,true);
+ if(!trackedWrittenSids.empty()){hakiosNoteWrittenSids(trackedWrittenSids,false);trackedWrittenSids.clear();}
+ if(holdsInFlightSlot){holdsInFlightSlot=false;if(dispatch_semaphore_t sem=inFlightSemaphore())dispatch_semaphore_signal(sem);}
  // Actual GPU completion (or a local refusal that never submitted) is the
  // release point. A retained completed command must not pin every old frame.
  [_surfaces removeAllObjects];[_writtenSurfaces removeAllObjects];[_resourceOwners removeAllObjects];
@@ -1797,6 +1836,16 @@ static void sweetEncodeTurns(NBCommandBuffer *commandBuffer) {
  dispatch_group_enter(_schedulingHandlers);
  @synchronized(gInFlight){[gInFlight addObject:self];}
  if(!self.encodeFailure) {
+  if(dispatch_semaphore_t sem=inFlightSemaphore()) {
+   if(dispatch_semaphore_wait(sem,dispatch_time(DISPATCH_TIME_NOW,2LL*NSEC_PER_SEC))==0)holdsInFlightSlot=true;
+  }
+  trackedWrittenSids.clear();
+  for(id item in _writtenSurfaces) {
+   IOSurfaceRef s=[item isKindOfClass:[NBTexture class]]?[(NBTexture *)item surface]:
+                  ([item isKindOfClass:[NBBuffer class]]?[(NBBuffer *)item surfaceOwner]:nullptr);
+   if(s){uint32_t sid=IOSurfaceGetID(s);if(sid && std::find(trackedWrittenSids.begin(),trackedWrittenSids.end(),sid)==trackedWrittenSids.end())trackedWrittenSids.push_back(sid);}
+  }
+  hakiosNoteWrittenSids(trackedWrittenSids,true);
   flushSurfaces(_surfaces);
   // Completion owns this reference; the runtime orders the non-owning scheduled callback before it.
   void *context=(__bridge_retained void *)self;
