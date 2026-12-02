@@ -174,13 +174,17 @@ static long metal_wait_seconds(void)
 static io_service_t wait_for_redwood_gpu(long patience, long *waited)
 {
 	*waited = 0;
-	io_service_t gpu = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("RedwoodGPU"));
+	io_service_t gpu = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("HakiosGPU"));
+	if (!gpu)
+		gpu = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("RedwoodGPU"));
 	while (!gpu && *waited < patience) {
 		if (*waited == 0)
-			sm2_log("waiting up to %ld s for RedwoodGPU before first Metal open", patience);
+			sm2_log("waiting up to %ld s for HakiosGPU/RedwoodGPU before first Metal open", patience);
 		sleep(1);
 		++*waited;
-		gpu = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("RedwoodGPU"));
+		gpu = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("HakiosGPU"));
+		if (!gpu)
+			gpu = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("RedwoodGPU"));
 	}
 	return gpu;
 }
@@ -269,6 +273,12 @@ static io_service_t wait_for_redwood_gpu(long patience, long *waited)
 		}
 		uint64_t registryID = 0;
 		IORegistryEntryGetRegistryEntryID(port, &registryID);
+		sm2_log("opening turnip=%s cache=%s regID=0x%llx", turnip.UTF8String, cache, (unsigned long long)registryID);
+		void *probe_dl = dlopen(turnip.UTF8String, RTLD_NOW);
+		if (!probe_dl)
+			sm2_log("dlopen turnip FAILED: %s", dlerror());
+		else
+			sm2_log("dlopen turnip OK (%p), calling native_bridge_metal_open", probe_dl);
 		double t0 = CFAbsoluteTimeGetCurrent();
 		@try {
 			device = native_bridge_metal_open(turnip.UTF8String, cache, registryID, missing);

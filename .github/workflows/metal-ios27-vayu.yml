@@ -49,7 +49,15 @@ jobs:
           set -euo pipefail
           METAL_WORK="$RUNNER_TEMP/metal-work" sh tools/build-turnip-ios.sh ios
 
+      - name: Cache metal2vulkan Rust bridge
+        id: m2v-cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/metal-work/m2v-bridge/ios
+          key: m2v-bridge-ios-${{ runner.arch }}-${{ hashFiles('tools/build-m2v-bridge.sh', 'userland/metal2/bridge/**') }}
+
       - name: Build metal2vulkan native bridge (Rust)
+        if: steps.m2v-cache.outputs.cache-hit != 'true'
         run: |
           set -euo pipefail
           METAL_WORK="$RUNNER_TEMP/metal-work" sh tools/build-m2v-bridge.sh ios

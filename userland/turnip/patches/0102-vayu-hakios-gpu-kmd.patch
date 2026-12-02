@@ -221,7 +221,7 @@ diff --git a/src/freedreno/vulkan/tu_knl_darwin.cc b/src/freedreno/vulkan/tu_knl
     size_t out_bytes = out_size;
     if (!dw.tunnel)
        return IOConnectCallStructMethod(dw.conn, method, in, in_size, out_size ? out : NULL,
-@@ -381,6 +570,23 @@
+@@ -381,6 +590,23 @@
  static VkResult
  dw_open_connection(struct tu_instance *instance)
  {
@@ -245,3 +245,29 @@ diff --git a/src/freedreno/vulkan/tu_knl_darwin.cc b/src/freedreno/vulkan/tu_knl
     /* TU_DARWIN_SERVICE names the IOKit service (default: the AGX accelerator the original Metal discovery finds), TU_DARWIN_OPEN_TYPE its open
      * type (default 0x4147, the type the driver serves to the plugin). NativeAdrenoGpuPublished with type 0 is the unsandboxed direct form. */
     const char *service_name = getenv("TU_DARWIN_SERVICE");
+@@ -502,6 +728,7 @@
+ darwin_allocate_iova(struct tu_device *dev, uint64_t size, uint64_t client_iova,
+                      enum tu_bo_alloc_flags flags, uint64_t *iova)
+ {
++   if (dw_hakios_mode) { *iova = 0; return VK_SUCCESS; }
+    *iova = 0;
+    mtx_lock(&dev->vma_mutex);
+    if (flags & TU_BO_ALLOC_REPLAYABLE) {
+@@ -528,6 +755,7 @@
+ static void
+ darwin_free_iova(struct tu_device *dev, uint64_t iova, uint64_t size)
+ {
++   if (dw_hakios_mode) return;
+    mtx_lock(&dev->vma_mutex);
+    util_vma_heap_free(&dev->vma, iova, size);
+    mtx_unlock(&dev->vma_mutex);
+@@ -654,7 +882,9 @@
+    NativeAdrenoAbiBoMapReply mapped = {};
+    kr = dw_call(NativeAdrenoMethodBoMap, &map, sizeof(map), &mapped, sizeof(mapped));
+    if (kr != KERN_SUCCESS) {
+       return darwin_map_failure(dev, reply.handle, iova, size, kr);
+    }
++   if (dw_hakios_mode)
++      iova = mapped.iova;
+ 
+    uint32_t gem_handle = (uint32_t)reply.handle;
