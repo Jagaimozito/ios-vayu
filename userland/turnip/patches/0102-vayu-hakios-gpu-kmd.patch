@@ -1,7 +1,7 @@
 diff --git a/src/freedreno/vulkan/tu_knl_darwin.cc b/src/freedreno/vulkan/tu_knl_darwin.cc
 --- a/src/freedreno/vulkan/tu_knl_darwin.cc
 +++ b/src/freedreno/vulkan/tu_knl_darwin.cc
-@@ -343,10 +343,250 @@
+@@ -343,10 +343,269 @@
     uint64_t enqueued, reaped, pressure_waits;
  };
  
@@ -14,6 +14,7 @@ diff --git a/src/freedreno/vulkan/tu_knl_darwin.cc b/src/freedreno/vulkan/tu_knl
 +   HK_MSM_GEM_INFO       = 0x43,
 +   HK_MSM_GEM_SUBMIT     = 0x46,
 +   HK_MSM_WAIT_FENCE     = 0x47,
++   HK_HAKIOS_IMPORT_HOST = 0x7d,
 +   HK_HAKIOS_SURFACE     = 0x7e,
 +   HK_MSM_INFO_GET_IOVA  = 1,
 +   HK_MSM_SUBMIT_CMD_BUF = 1,
@@ -39,10 +40,15 @@ diff --git a/src/freedreno/vulkan/tu_knl_darwin.cc b/src/freedreno/vulkan/tu_knl
 +   uint64_t size;
 +   uint32_t offset, rowBytes, width, height, pixelFormat, planes;
 +};
++struct hk_import_host {
++   uint64_t address;
++   uint64_t size;
++   uint32_t handle, flags;
++};
 +
 +static bool dw_hakios_mode = false;
-+static uint64_t dw_bo_iova_cache[8192];
-+static uint64_t dw_bo_size_cache[8192];
++static uint64_t dw_bo_iova_cache[8193];
++static uint64_t dw_bo_size_cache[8193];
 +
 +static kern_return_t
 +hk_ioctl(uint32_t sel, void *data, size_t size)
@@ -116,8 +122,21 @@ diff --git a/src/freedreno/vulkan/tu_knl_darwin.cc b/src/freedreno/vulkan/tu_knl
 +      if (!lookup)
 +         lookup = (lookup_fn)dlsym(RTLD_DEFAULT, "hakios_lookup_import_surface");
 +      uint32_t sid = lookup ? lookup((void *)(uintptr_t)req->address) : 0;
-+      if (!sid)
-+         return kIOReturnUnsupported;
++      if (!sid) {
++         struct hk_import_host ih;
++         memset(&ih, 0, sizeof(ih));
++         ih.address = req->address;
++         ih.size = req->bytes;
++         kern_return_t kr = hk_ioctl(HK_HAKIOS_IMPORT_HOST, &ih, sizeof(ih));
++         if (kr != KERN_SUCCESS || !ih.handle)
++            return kr != KERN_SUCCESS ? kr : kIOReturnNoMemory;
++         if (ih.handle <= 8192) {
++            dw_bo_size_cache[ih.handle] = req->bytes;
++            dw_bo_iova_cache[ih.handle] = 0;
++         }
++         rep->handle = ih.handle;
++         return KERN_SUCCESS;
++      }
 +      struct hk_surface hs;
 +      memset(&hs, 0, sizeof(hs));
 +      hs.surface = sid;

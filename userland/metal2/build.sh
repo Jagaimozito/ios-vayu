@@ -13,6 +13,9 @@ TURNIP=$W/turnip/build-ios/src/freedreno/vulkan/libvulkan_freedreno.dylib
 B=out/SweetMetal2.bundle
 INC=$W/metal2-inc
 rm -rf "$B" "$INC" && mkdir -p "$B" "$INC"
+xcrun -sdk iphoneos metal -mios-version-min=16.0 -c TurnShaders.metal -o "$INC/turn.air"
+xcrun -sdk iphoneos metallib "$INC/turn.air" -o "$INC/turn.metallib"
+{ echo "static const unsigned char sweet_turn_metallib[] = {"; xxd -i < "$INC/turn.metallib"; echo "};"; } > "$INC/TurnShaders.inc"
 xcrun -sdk iphoneos metal -mios-version-min=16.0 -c YCbCrProbe.metal -o "$INC/ycc-probe.air"
 xcrun -sdk iphoneos metallib "$INC/ycc-probe.air" -o "$INC/ycc-probe.metallib"
 { echo "static const unsigned char sweet_ycc_probe_metallib[] = {"; xxd -i < "$INC/ycc-probe.metallib"; echo "};"; } > "$INC/YCbCrProbe.inc"

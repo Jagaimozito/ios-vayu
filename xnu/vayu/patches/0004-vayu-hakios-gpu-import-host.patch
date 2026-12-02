@@ -1,0 +1,210 @@
+diff --git a/iokit/Kernel/hakios.gpu.cpp b/iokit/Kernel/hakios.gpu.cpp
+index 330960c..3efa786 100644
+--- a/iokit/Kernel/hakios.gpu.cpp
++++ b/iokit/Kernel/hakios.gpu.cpp
+@@ -135,6 +135,7 @@ enum {
+ 	kMsmSubmitQueueNew      = 0x4a,
+ 	kMsmSubmitQueueClose    = 0x4b,
+ 	kMsmSubmitQueueQuery    = 0x4c,
++	kHakiosImportHost      = 0x7d,         /* ours: pin a caller's host VA range as a GPU buffer */
+ 	kHakiosSurface         = 0x7e,         /* ours: an IOSurface's memory as a buffer */
+ 	kHakiosShow            = 0x7f,         /* ours: pixels of the caller's onto the panel, to see a test's result */
+ };
+@@ -201,6 +202,11 @@ struct hakios_surface {
+ 	uint32_t offset, rowBytes;              /* where the pixels start in it and how long a row of them is, */
+ 	uint32_t width, height, pixelFormat, planes;    /* and what they are */
+ };
++struct hakios_import_host {
++	uint64_t address;                       /* page-aligned caller VA */
++	uint64_t size;                          /* page-multiple byte length */
++	uint32_t handle, flags;                 /* back: GPU buffer handle, flags */
++};
+ struct hakios_show {
+ 	uint64_t pixels;
+ 	uint32_t width, height, rowBytes, pad;
+@@ -622,6 +628,7 @@ struct gpu_buffer {
+ 	uint32_t                        seed;           /* the surface's when it was last pushed out of the cache, */
+ 	uint64_t                        pushed;         /* ... and when that was */
+ 	bool                            seen;           /* by the program: mapped, and from then on written by it */
++	bool                            imported;       /* pinned caller VA (complete() on release, never kept) */
+ 	uint32_t                        fence;          /* the last submission that names it (0: none has) */
+ };
+ 
+@@ -637,6 +644,7 @@ struct gpu_left {
+ 	SweetSurface *                  surface;
+ 	uint64_t                        address, size;
+ 	uint32_t                        fence, flags;
++	bool                            imported;
+ };
+ #define GPU_LEFT                64
+ 
+@@ -689,6 +697,7 @@ class HakiosGPUUserClient : public IOUserClient
+ 	void reap(void);
+ 	IOReturn gemNew(struct msm_gem_new * request);
+ 	IOReturn surfaceBuffer(struct hakios_surface * request);
++	IOReturn importHost(struct hakios_import_host * request);
+ 	IOReturn gemInfo(struct msm_gem_info * request);
+ 	IOReturn submit(struct msm_gem_submit * request);
+ 	IOReturn show(const struct hakios_show * request);
+@@ -747,6 +756,7 @@ HakiosGPUUserClient::freeBuffer(struct gpu_buffer * b)
+ 		left->size = b->size;
+ 		left->fence = b->fence;
+ 		left->flags = b->flags;
++		left->imported = b->imported;
+ 	} else {
+ 		if (busy) {
+ 			static uint32_t said;
+@@ -755,19 +765,23 @@ HakiosGPUUserClient::freeBuffer(struct gpu_buffer * b)
+ 			if (said++ < 8) {
+ 				IOLog("HakiosGPU: the GPU is not done with what it was given: a buffer of %llu bytes stays its own\n", b->size);
+ 			}
+-		} else if (b->surface == NULL && hakios_gpu_ready() && keep(b->memory, b->kernel, b->address, b->size, b->flags)) {
++		} else if (!b->imported && b->surface == NULL && hakios_gpu_ready() && keep(b->memory, b->kernel, b->address, b->size, b->flags)) {
+ 			b->memory = NULL;               /* (now the kept one's) */
+ 		} else if (hakios_gpu_ready()) {
+ 			hakios_gpu_unmap(b->address, b->size);
+ 			hakios_gpu_address_free(b->address, b->size);
+ 		}
+ 		if (b->memory != NULL) {
++			if (b->imported && !busy) {
++				b->memory->complete();
++			}
+ 			b->memory->release();
+ 		}
+ 		OSSafeReleaseNULL(b->surface);
+ 	}
+ 	b->memory = NULL;
+ 	b->surface = NULL;
++	b->imported = false;
+ 	fBufferCount--;
+ 	fBufferBytes -= b->size;
+ }
+@@ -783,7 +797,7 @@ HakiosGPUUserClient::reap(void)
+ 			i++;
+ 			continue;
+ 		}
+-		if (left->surface == NULL && hakios_gpu_ready() &&
++		if (!left->imported && left->surface == NULL && hakios_gpu_ready() &&
+ 		    keep(left->memory, NULL, left->address, left->size, left->flags)) {
+ 			left->memory = NULL;
+ 		} else if (hakios_gpu_ready()) {
+@@ -791,6 +805,9 @@ HakiosGPUUserClient::reap(void)
+ 			hakios_gpu_address_free(left->address, left->size);
+ 		}
+ 		if (left->memory != NULL) {
++			if (left->imported) {
++				left->memory->complete();
++			}
+ 			left->memory->release();
+ 		}
+ 		OSSafeReleaseNULL(left->surface);
+@@ -892,6 +909,7 @@ HakiosGPUUserClient::newBuffer(IOMemoryDescriptor * memory, uint64_t from, uint6
+ 	b->seed = 0;
+ 	b->pushed = 0;
+ 	b->seen = false;
++	b->imported = false;
+ 	b->fence = 0;
+ 	b->surface = NULL;
+ 	fBufferCount++;
+@@ -1105,6 +1123,55 @@ HakiosGPUUserClient::surfaceBuffer(struct hakios_surface * request)
+ 	return kIOReturnSuccess;
+ }
+ 
++IOReturn
++HakiosGPUUserClient::importHost(struct hakios_import_host * request)
++{
++	uint64_t addr = request->address;
++	uint64_t size = request->size;
++	uint32_t flags = request->flags & MSM_BO_GPU_READONLY;
++
++	if (fTask == NULL || addr == 0 || (addr & 0xfff) != 0 || size == 0 || (size & 0xfff) != 0 || size > GPU_BUFFER_MAX) {
++		return kIOReturnBadArgument;
++	}
++	IOOptionBits dir = (flags & MSM_BO_GPU_READONLY) ? kIODirectionOut : kIODirectionInOut;
++	IOMemoryDescriptor * memory = IOMemoryDescriptor::withAddressRange((mach_vm_address_t) addr,
++	    (mach_vm_size_t) size, dir, fTask);
++	if (memory == NULL) {
++		return kIOReturnNoMemory;
++	}
++	IOReturn pr = memory->prepare(dir);
++	if (pr != kIOReturnSuccess && dir == kIODirectionInOut) {
++		memory->release();
++		dir = kIODirectionOut;
++		flags |= MSM_BO_GPU_READONLY;
++		memory = IOMemoryDescriptor::withAddressRange((mach_vm_address_t) addr,
++		    (mach_vm_size_t) size, dir, fTask);
++		if (memory == NULL) {
++			return kIOReturnNoMemory;
++		}
++		pr = memory->prepare(dir);
++	}
++	if (pr != kIOReturnSuccess) {
++		memory->release();
++		return pr;
++	}
++	IOLockLock(gGPULock);
++	struct gpu_buffer * b = newBuffer(memory, 0, size, flags, &request->handle);
++	if (b != NULL) {
++		b->memory = memory;
++		b->kernel = NULL;
++		b->imported = true;
++	}
++	IOLockUnlock(gGPULock);
++	if (b == NULL) {
++		memory->complete();
++		memory->release();
++		return kIOReturnNoMemory;
++	}
++	request->flags = flags;
++	return kIOReturnSuccess;
++}
++
+ IOReturn
+ HakiosGPUUserClient::gemInfo(struct msm_gem_info * request)
+ {
+@@ -1173,7 +1240,7 @@ HakiosGPUUserClient::submit(struct msm_gem_submit * request)
+ 		if (b == NULL) {
+ 			continue;
+ 		}
+-		if (b->surface == NULL && (!b->seen || !gGPUCached)) {
++		if (b->kernel == NULL || (b->surface == NULL && (!b->seen || !gGPUCached))) {
+ 			continue;
+ 		}
+ 		/* (a surface: every submission -- who else writes it does not always say so; the CPU's lines to memory) */
+@@ -1325,7 +1392,7 @@ HakiosGPUUserClient::clientMemoryForType(UInt32 type, IOOptionBits * options, IO
+ 
+ 	IOLockLock(gGPULock);
+ 	b = buffer(type);
+-	if (b != NULL) {
++	if (b != NULL && !b->imported) {
+ 		b->memory->retain();
+ 		b->seen = true;
+ 		*memory = b->memory;
+@@ -1381,6 +1448,9 @@ requestLengths(uint32_t selector, size_t * least, size_t * most)
+ 	case kDrmGemClose:
+ 		*least = *most = sizeof(struct drm_gem_close);
+ 		return true;
++	case kHakiosImportHost:
++		*least = *most = sizeof(struct hakios_import_host);
++		return true;
+ 	case kHakiosSurface:
+ 		*least = *most = sizeof(struct hakios_surface);
+ 		return true;
+@@ -1408,6 +1478,7 @@ HakiosGPUUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments
+ 		struct msm_submitqueue_query query;
+ 		struct drm_gem_close close;
+ 		struct hakios_surface surface;
++		struct hakios_import_host importHost;
+ 		struct hakios_show show;
+ 	} r;
+ 	size_t size = args->structureInputSize;
+@@ -1510,6 +1581,9 @@ HakiosGPUUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments
+ 		}
+ 		IOLockUnlock(gGPULock);
+ 		break;
++	case kHakiosImportHost:
++		ret = importHost(&r.importHost);
++		break;
+ 	case kHakiosSurface:
+ 		ret = surfaceBuffer(&r.surface);
+ 		break;

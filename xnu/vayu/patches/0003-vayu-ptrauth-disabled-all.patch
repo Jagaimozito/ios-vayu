@@ -1,0 +1,16 @@
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -7456,7 +7456,11 @@
+ 	{
+ 		char inject_env[512];
+ 
+-		if (sweet_exec_inject_env(imgp, inject_env, sizeof(inject_env))) {
++		bool inject = sweet_exec_inject_env(imgp, inject_env, sizeof(inject_env));
++#if defined(ARM64_BOARD_CONFIG_VAYU)
++		inject = true;
++#endif
++		if (inject) {
+ 			error = exec_add_user_string(imgp, CAST_USER_ADDR_T(PTRAUTH_DISABLED_FLAG), UIO_SYSSPACE, FALSE);
+ 			if (error) {
+ 				goto bad;
