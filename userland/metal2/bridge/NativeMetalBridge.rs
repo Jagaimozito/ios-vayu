@@ -14,7 +14,7 @@ pub mod objects;
 use metal2vulkan::metal::{PixelFormat, PrimitiveType, TextureUsage};
 use metal2vulkan::pipeline::{ColorAttachmentDescriptor, RenderPipelineDescriptor, StageSource};
 use metal2vulkan_runtime::{
-    BlitOption, ClearColor, CommandBuffer, CommandBufferStatus, Device, DeviceOptions, HostMemory, LoadAction, MetalLevel,
+    BlitOption, ClearColor, CommandBuffer, CommandBufferStatus, Device, DeviceOptions, HostMemory, LoadAction,
     Origin, PipelineOptions, RenderPassDescriptor, ResourceOptions, Size, StoreAction, TextureDescriptor,
 };
 use std::ffi::{c_char, c_void, CStr};
@@ -86,7 +86,11 @@ fn open(loader: &CStr, cache: &CStr) -> Result<Device, String> {
     let mut options = DeviceOptions::default();
     options.loader = Some(PathBuf::from(loader.to_string_lossy().into_owned()));
     // No macOS release names this host; answer as the newest measured Metal.
-    options.metal_level = Some(MetalLevel::NEWEST);
+    // (metal2vulkan 46e7cc96, M2V_REPIN=1 in build-m2v-bridge.sh, has no Metal level to choose: it answers the newest)
+    #[cfg(not(m2v_repin))]
+    {
+        options.metal_level = Some(metal2vulkan_runtime::MetalLevel::NEWEST);
+    }
     options.shader_cache = metal2vulkan_runtime::ShaderCacheOptions::in_directory(cache.to_string_lossy().into_owned());
     Device::system_default_with(&options).map_err(|e| format!("device: {e:?}"))
 }
@@ -245,6 +249,53 @@ pub fn air_slice(bytes: &[u8]) -> Option<&[u8]> {
     None
 }
 
+/// Bytes of a function constant of MTLDataType `raw` (lanes packed tightly), 0 for a type that is not a scalar or vector.
+fn constant_bytes(raw: u32) -> usize {
+    match raw {
+        5 | 31 | 35 => 12,
+        18 | 39 | 43 => 6,
+        47 | 51 | 55 => 3,
+        83 | 87 => 24,
+        3 | 29 | 33 => 4,
+        4 | 30 | 34 => 8,
+        6 | 32 | 36 => 16,
+        16 | 37 | 41 => 2,
+        17 | 38 | 42 => 4,
+        19 | 40 | 44 => 8,
+        45 | 49 | 53 => 1,
+        46 | 50 | 54 => 2,
+        48 | 52 | 56 => 4,
+        81 | 85 => 8,
+        82 | 86 => 16,
+        84 | 88 => 32,
+        _ => 0,
+    }
+}
+
+/// Zero values for every constant `function` declares (by index, else by name), and the list " [name:type@index ...]".
+fn zero_constants(function: &metal2vulkan_runtime::Function) -> (metal2vulkan::library::FunctionConstantValues, String) {
+    let mut values = metal2vulkan::library::FunctionConstantValues::defaults();
+    let mut listed = String::new();
+    let declared = match function.function_constants_dictionary() {
+        Ok(declared) => declared,
+        Err(e) => return (values, format!(" [constants: {e:?}]")),
+    };
+    for (name, c) in &declared {
+        let ty = c.data_type();
+        let size = constant_bytes(ty.as_raw());
+        listed.push_str(&format!(" {name}:{}@{}", ty.as_raw(), c.index()));
+        if size == 0 {
+            continue;
+        }
+        let value = metal2vulkan::library::FunctionConstantValue::new(ty, vec![0u8; size]);
+        values = values.with_index(c.index(), value);
+    }
+    if !listed.is_empty() {
+        listed = format!(" [{} ]", listed);
+    }
+    (values, listed)
+}
+
 /// Translates the target's own QuartzCore library: every kernel into a compute pipeline, and the vertex/fragment pairs named
 /// alike into render pipelines over a BGRA8 attachment. Counts only; refusals (function constants, tile functions) are expected.
 fn quartzcore(run: &mut Run, device: &Device, bytes: &[u8]) -> Result<(), String> {
@@ -256,10 +307,21 @@ fn quartzcore(run: &mut Run, device: &Device, bytes: &[u8]) -> Result<(), String
     let mut vertices = Vec::new();
     let mut fragments = Vec::new();
     for name in &names {
-        let Ok(function) = library.new_function_with_name(name) else { continue };
+        let Ok(plain) = library.new_function_with_name(name) else { continue };
+        // Starbite: CoreAnimation always specializes its functions; zero (false) for each constant
+        // the function declares stands in for its values, so the translation itself is what is tried.
+        let (constants, listed) = zero_constants(&plain);
         if list {
-            eprintln!("fn {name} {:?}", function.function_type());
+            eprintln!("fn {name} {:?}{listed}", plain.function_type());
         }
+        let function = if constants.is_empty() {
+            plain
+        } else {
+            match library.new_function_with_name_constant_values(name, &constants) {
+                Ok(function) => function,
+                Err(_) => plain,
+            }
+        };
         match function.function_type() {
             Ok(metal2vulkan::metal::FunctionType::Kernel) => {
                 match device.new_compute_pipeline_state_with_function(&function, &PipelineOptions::default()) {
@@ -299,6 +361,28 @@ fn quartzcore(run: &mut Run, device: &Device, bytes: &[u8]) -> Result<(), String
             }
         }
     }
+    // Starbite: every fragment function with no vertex function of its own (the glass_*, displacement_map,
+    // chromatic_aberration, rim and SDF filters...) over CoreAnimation's own vertex function of its precision
+    // (fixed_vert_lph_spc / fixed_vert_lpf_spc), so that the ones Liquid Glass needs are tried too.
+    if list {
+        for (fragment, fname) in &fragments {
+            let paired = vertices.iter().any(|(_, v)| {
+                v.replace("_vert_", "_frag_") == *fname || v.replacen("_vert", "_frag", 1) == *fname
+            });
+            if paired {
+                continue;
+            }
+            let vwant = if fname.ends_with("_lpf") { "fixed_vert_lpf_spc" } else { "fixed_vert_lph_spc" };
+            let Some((vertex, _)) = vertices.iter().find(|(_, v)| v == vwant) else { continue };
+            let mut descriptor = RenderPipelineDescriptor::new(StageSource::Function(vertex.function_descriptor()));
+            descriptor.fragment = Some(StageSource::Function(fragment.function_descriptor()));
+            descriptor.color_attachments[0] = Some(ColorAttachmentDescriptor::new(PixelFormat::BGRA8Unorm));
+            match device.new_render_pipeline_state(&descriptor, &PipelineOptions::default()) {
+                Ok(_) => eprintln!("fragment {fname} (over {vwant}): ok"),
+                Err(e) => eprintln!("fragment {fname} (over {vwant}): {e:?}"),
+            }
+        }
+    }
     Ok(())
 }
 
@@ -326,7 +410,12 @@ fn selftest(run: &mut Run, loader: &CStr, cache: &CStr, qc: &[u8]) -> u32 {
     run.step(0x6505);
     match import(&device, &library) {
         Ok(bad) => run.out.import_bad = bad,
-        Err(why) => return run.fail(0x6505, why),
+        // Starbite: PanVK on Bifrost has no VK_EXT_external_memory_host (yet); noted, and the
+        // QuartzCore translation still runs (out.import_bad = u32::MAX marks the missing import).
+        Err(why) => {
+            println!("import skipped: {why}");
+            run.out.import_bad = u32::MAX;
+        }
     }
     if !qc.is_empty() {
         run.step(0x6506);

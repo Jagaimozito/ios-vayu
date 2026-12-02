@@ -46,6 +46,9 @@ struct NmbShaderCacheStats {
 };
 bool nmb_device_shader_cache_stats(const NmbDevice *, struct NmbShaderCacheStats *);
 size_t nmb_last_warning(char *out, size_t size);
+// The oldest of the process's first 300 distinct runtime messages not yet taken (0: none); the device's work counts that are not zero.
+size_t nmb_take_message(char *out, size_t size);
+size_t nmb_device_work_counts_text(const NmbDevice *, char *out, size_t size);
 bool nmb_device_max_threads_per_threadgroup(const NmbDevice *, uint64_t out[3]);
 /* Device queries the runtime answers by Metal selector: Apple's private counts and flags where the device has an answer of its own,
  * and the public queries. A selector's kind says its result and argument. */
@@ -72,6 +75,9 @@ uint64_t nmb_buffer_gpu_address(const NmbBuffer *);
 struct NmbTextureDescriptor {
     uint64_t type, format, width, height, depth, levels, samples, array_length, usage, options;
 };
+/* Heap resource size and alignment queries (MTLSizeAndAlign: {size, align}). */
+bool nmb_device_heap_buffer_size_and_align(const NmbDevice *, uint64_t length, uint64_t options, uint64_t out[2]);
+bool nmb_device_heap_texture_size_and_align(const NmbDevice *, const struct NmbTextureDescriptor *, uint64_t out[2]);
 /* Heaps: type 0 automatic / 1 placement; offset UINT64_MAX asks an automatic heap to place the resource. */
 NmbHeap *nmb_heap_new(NmbDevice *, uint64_t type, uint64_t size, uint64_t options);
 void nmb_heap_release(NmbHeap *);
@@ -84,15 +90,27 @@ NmbBuffer *nmb_heap_new_buffer(const NmbHeap *, uint64_t length, uint64_t option
 NmbTexture *nmb_heap_new_texture(const NmbHeap *, const struct NmbTextureDescriptor *, uint64_t offset);
 NmbTexture *nmb_texture_new(NmbDevice *, const struct NmbTextureDescriptor *);
 /* A linear texture over a buffer's bytes; iosurface marks the buffer as standing for a surface without planes (Metal's IOSurface rules). */
-NmbTexture *nmb_texture_new_on_buffer(NmbBuffer *, const struct NmbTextureDescriptor *, uint64_t offset, uint64_t bytes_per_row, bool iosurface,
-                                      bool planar, uint64_t surface_plane, uint32_t surface_pixel_format, uint64_t surface_width, uint64_t surface_height,
-                                      uint64_t chroma_offset, uint64_t chroma_bytes_per_row);
+NmbTexture *nmb_texture_new_on_buffer(NmbBuffer *, const struct NmbTextureDescriptor *, uint64_t offset, uint64_t bytes_per_row, bool iosurface);
+struct NmbSurfacePlane {
+    uint64_t offset, bytes_per_row;
+    bool planar, has_ycbcr;
+    uint32_t pixel_format;
+    uint64_t plane, width, height, chroma_offset, chroma_bytes_per_row;
+    const char *matrix;
+};
+NmbTexture *nmb_texture_new_iosurface(NmbBuffer *, const struct NmbTextureDescriptor *, const struct NmbSurfacePlane *);
 NmbTexture *nmb_texture_new_linear(NmbBuffer *, const struct NmbTextureDescriptor *, uint64_t offset, uint64_t bytes_per_row, uint64_t bytes_per_image);
 /* whole: a view of every level and slice as format; else levels and slices are {start, count} and kind the view's texture type. */
 NmbTexture *nmb_texture_new_view(NmbTexture *, uint64_t format, uint64_t kind, const uint64_t levels[2], const uint64_t slices[2], bool whole);
 /* setPurgeableState: with Metal's raw state; the answer's raw state, 0 where it fails. */
 uint64_t nmb_texture_set_purgeable_state(const NmbTexture *, uint64_t state);
 uint64_t nmb_buffer_set_purgeable_state(const NmbBuffer *, uint64_t state);
+bool nmb_buffer_make_aliasable(const NmbBuffer *);
+bool nmb_buffer_is_aliasable(const NmbBuffer *);
+uint64_t nmb_buffer_heap_offset(const NmbBuffer *);
+bool nmb_texture_make_aliasable(const NmbTexture *);
+bool nmb_texture_is_aliasable(const NmbTexture *);
+uint64_t nmb_texture_heap_offset(const NmbTexture *);
 void nmb_texture_release(NmbTexture *);
 void nmb_texture_describe(const NmbTexture *, struct NmbTextureDescriptor *out);
 bool nmb_texture_replace(NmbTexture *, const uint64_t region[6], uint64_t level, uint64_t slice, const void *bytes, uint64_t bytes_per_row,
@@ -110,6 +128,8 @@ NmbFunction *nmb_function_new(NmbLibrary *, const char *name);
  * indexed value; bytes holds the value's bytes. */
 struct NmbConstant {uint64_t type, index; const char *name; const void *bytes; uint64_t length;};
 NmbFunction *nmb_function_new_specialized(NmbLibrary *, const char *name, const struct NmbConstant *constants, uint32_t count);
+NmbFunction *nmb_function_new_with_descriptor(NmbLibrary *, const char *name, const char *specialized_name, uint64_t options,
+                                              const struct NmbConstant *constants, uint32_t count, bool has_constants);
 void nmb_function_release(NmbFunction *);
 /* Metal's MTLFunctionType (1 vertex, 2 fragment, 3 kernel, ...). */
 uint64_t nmb_function_type(const NmbFunction *);
@@ -118,7 +138,24 @@ NmbComputePipeline *nmb_compute_pipeline_new(NmbDevice *, NmbFunction *);
 void nmb_compute_pipeline_release(NmbComputePipeline *);
 uint64_t nmb_compute_pipeline_max_threads(const NmbComputePipeline *);
 uint64_t nmb_compute_pipeline_execution_width(const NmbComputePipeline *);
+uint64_t nmb_compute_pipeline_static_threadgroup_memory(const NmbComputePipeline *);
+bool nmb_compute_pipeline_required_threads(const NmbComputePipeline *, uint64_t out[3]);
 
+struct NmbLinkedGroup {
+    const char *name;
+    NmbFunction *const *functions;
+    uint32_t count;
+};
+struct NmbLinkedFunctions {
+    NmbFunction *const *functions;
+    uint32_t function_count;
+    NmbFunction *const *private_functions;
+    uint32_t private_function_count;
+    NmbFunction *const *binary_functions;
+    uint32_t binary_function_count;
+    const struct NmbLinkedGroup *groups;
+    uint32_t group_count;
+};
 struct NmbColorAttachment {
     uint64_t format, write_mask, blending, source_rgb, destination_rgb, rgb_operation, source_alpha, destination_alpha, alpha_operation;
 };
@@ -126,8 +163,11 @@ struct NmbVertexAttribute {uint64_t format, offset, buffer;};
 struct NmbVertexLayout {uint64_t stride, step_function, step_rate;};
 struct NmbRenderPipelineDescriptor {
     NmbFunction *vertex, *fragment;
+    struct NmbLinkedFunctions vertex_linked, fragment_linked;
     struct NmbColorAttachment colors[8];
     uint64_t depth_format, stencil_format, samples, topology, rasterization;
+    uint64_t max_vertex_call_stack_depth, max_fragment_call_stack_depth;
+    uint64_t adding_vertex_binary_functions, adding_fragment_binary_functions;
     uint64_t vertex_inputs; /* 0: no vertex descriptor */
     struct NmbVertexAttribute attributes[31];
     struct NmbVertexLayout layouts[31];
@@ -138,6 +178,7 @@ NmbRenderPipeline *nmb_render_pipeline_new(NmbDevice *, const struct NmbRenderPi
 struct NmbPipelineOptions {uint64_t flags; NmbBinaryArchive *const *archives; size_t archive_count;};
 struct NmbComputePipelineDescriptor {
     NmbFunction *function;
+    struct NmbLinkedFunctions linked;
     uint64_t max_threads, multiple_of_execution_width, indirect, max_call_stack_depth, adding_binary_functions;
     uint64_t mutability[31];
 };
@@ -209,9 +250,6 @@ struct NmbPassAttachment {
     NmbTexture *texture;
     uint64_t level, slice, depth_plane, load, store;
     double clear[4]; /* color, or clear[0] depth / stencil */
-    /* 0247: the multisample resolve target (store MultisampleResolve / StoreAndMultisampleResolve), or null */
-    NmbTexture *resolve;
-    uint64_t resolve_level, resolve_slice, resolve_depth_plane;
 };
 struct NmbRenderPassDescriptor {
     struct NmbPassAttachment colors[8], depth, stencil;
@@ -243,9 +281,6 @@ bool nmb_render_set_blend_color(NmbEncoder *, const float color[4]);
 bool nmb_render_set_depth_bias(NmbEncoder *, float bias, float slope_scale, float clamp);
 bool nmb_render_set_line_width(NmbEncoder *, float width);
 bool nmb_render_set_visibility_mode(NmbEncoder *, uint64_t mode, uint64_t offset);
-bool nmb_render_set_color_store_action(NmbEncoder *, uint64_t action, uint32_t index);
-bool nmb_render_set_depth_store_action(NmbEncoder *, uint64_t action);
-bool nmb_render_set_stencil_store_action(NmbEncoder *, uint64_t action);
 bool nmb_render_draw(NmbEncoder *, uint64_t primitive, uint32_t start, uint32_t count, uint32_t instances, uint32_t base_instance);
 bool nmb_render_draw_indexed(NmbEncoder *, uint64_t primitive, uint32_t count, uint64_t index_type, NmbBuffer *indices, uint64_t offset,
                              uint32_t instances, int32_t base_vertex, uint32_t base_instance);

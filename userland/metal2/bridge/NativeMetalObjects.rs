@@ -8,19 +8,22 @@ use metal2vulkan::bind::SamplerDescriptor;
 use metal2vulkan::metal::state::{DepthStencilDescriptor, StencilDescriptor};
 use metal2vulkan::library::{FunctionConstantValue, FunctionConstantValues};
 use metal2vulkan::metal::{
-    BlendFactor, BlendOperation, ColorWriteMask, CompareFunction, CullMode, DataType, IndexType, PixelFormat, PrimitiveTopologyClass,
-    PrimitiveType, RenderStages, SamplerAddressMode, SamplerBorderColor, SamplerMinMagFilter, SamplerMipFilter, StencilOperation, TextureType,
-    TextureUsage, TriangleFillMode, VertexFormat, VertexStepFunction, Winding,
+    BlendFactor, BlendOperation, ColorWriteMask, CompareFunction, CullMode, DataType, FunctionOptions, IndexType, PixelFormat,
+    PrimitiveTopologyClass, PrimitiveType, RenderStages, SamplerAddressMode, SamplerBorderColor, SamplerMinMagFilter, SamplerMipFilter,
+    StencilOperation, TextureType, TextureUsage, TriangleFillMode, VertexFormat, VertexStepFunction, Winding,
 };
 use metal2vulkan::pipeline::{
-    ColorAttachmentDescriptor, ComputePipelineDescriptor, RenderPipelineDescriptor, StageSource, VertexAttributeDescriptor, VertexBufferLayoutDescriptor,
-    VertexDescriptor,
+    ColorAttachmentDescriptor, ComputePipelineDescriptor, LinkedFunction, LinkedFunctions, RenderPipelineDescriptor, StageSource,
+    VertexAttributeDescriptor, VertexBufferLayoutDescriptor, VertexDescriptor,
 };
 use metal2vulkan_runtime::{
-    BinaryArchive, BinaryArchiveDescriptor, BlitCommandEncoder, FamilyRow, FeatureRow, GpuFamily, RowState, BlitOption, Buffer, ClearColor, CommandBuffer, CommandQueue, ComputeCommandEncoder,
-    ComputePipelineState, DebugMessage, DepthStencilState, Device, DeviceOptions, MessageSeverity, MessageSink, Event, EventRef, Fence, Function, Heap, HeapDescriptor, HeapType, HostMemory, IoSurfacePlane, Library, LoadAction,
-    MetalLevel, Origin, PipelineOption, PipelineOptions, PurgeableState, PrivateCount, PrivateFlag, PrivateProperties, MAX_COLOR_ATTACHMENTS, Region, RenderCommandEncoder, RenderPassDescriptor, RenderPipelineState, ResourceOptions,
-    IoSurfaceYCbCr, SamplerState, ScissorRect, SharedEvent, SharedEventListener, Size, StoreAction, Texture, TextureDescriptor, Viewport, VisibilityResultMode,
+    BinaryArchive, BinaryArchiveDescriptor, BlitCommandEncoder, FamilyRow, FeatureRow, FunctionDescriptor as RuntimeFunctionDescriptor,
+    GpuFamily, RowState, BlitOption, Buffer, ClearColor, CommandBuffer, CommandQueue, ComputeCommandEncoder, ComputePipelineState,
+    DebugMessage, DepthStencilState, Device, DeviceOptions, MessageSeverity, MessageSink, Event, EventRef, Fence, Function, Heap,
+    HeapDescriptor, HeapType, HostMemory, IoSurfacePlane, IoSurfaceYCbCr, Library, LoadAction, Origin, PipelineOption,
+    PipelineOptions, PurgeableState, PrivateCount, PrivateFlag, PrivateProperties, MAX_COLOR_ATTACHMENTS, Region, RenderCommandEncoder,
+    RenderPassDescriptor, RenderPipelineState, ResourceOptions, SamplerState, ScissorRect, SharedEvent, SharedEventListener, Size,
+    StoreAction, SurfaceYCbCrMatrix, Texture, TextureDescriptor, Viewport, VisibilityResultMode,
 };
 use std::cell::RefCell;
 use std::ffi::{c_char, c_void, CStr};
@@ -102,7 +105,9 @@ fn e<E: std::fmt::Debug>(what: &'static str) -> impl FnOnce(E) -> String {
 }
 
 fn options(value: u64) -> Result<ResourceOptions, String> {
-    ResourceOptions::from_raw(value).map_err(e("resource options"))
+    ResourceOptions::from_raw(value)
+        .or_else(|_| ResourceOptions::from_raw(value & 0x3ff))
+        .map_err(e("resource options"))
 }
 
 #[unsafe(no_mangle)]
@@ -161,7 +166,21 @@ pub unsafe extern "C" fn nmb_device_open(loader: *const c_char, cache: *const c_
         let (loader, cache) = unsafe { (CStr::from_ptr(loader), CStr::from_ptr(cache)) };
         let mut options = DeviceOptions::default();
         options.loader = Some(PathBuf::from(loader.to_string_lossy().into_owned()));
-        options.metal_level = Some(MetalLevel::NEWEST);
+        #[cfg(not(m2v_repin))]
+        {
+            options.metal_level = Some(metal2vulkan_runtime::MetalLevel::NEWEST);
+            // Render padded IOSurface rows in place when recorded 16x4 GMEM tile-store bounds fit (`0008` + `0016`),
+            // and skip encoder replay-call logging since this frontend never calls `rebind_bytes_no_copy` (`0013`).
+            options.policy.padded_reads = metal2vulkan::device::PaddedReadsPolicy::AliasWrites;
+            options.refuse_rebinds = true;
+        }
+        // The re-pinned runtime (metal2vulkan 46e7cc96 with AdrenoMetal's 0063/0064, M2V_REPIN=1): imported surfaces and
+        // padded buffers in place, written ones too where their tile stores stay within their rows, which is upstream's form
+        // of our patches 0008/0016/0101 (AdrenoMetal sets the same); it has no Metal level to choose and no rebind refusal.
+        #[cfg(m2v_repin)]
+        {
+            options.policy.host_page_textures = metal2vulkan::device::HostPageTexturePolicy::InPlaceWrites;
+        }
         options.shader_cache = metal2vulkan_runtime::ShaderCacheOptions::in_directory(cache.to_string_lossy().into_owned());
         options.messages = Some(MessageSink::new(observe_message));
         Ok(boxed(NmbDevice(Device::system_default_with(&options).map_err(e("device"))?, std::sync::OnceLock::new(), std::sync::Mutex::new(()))))
@@ -201,6 +220,8 @@ fn log_message(message: &DebugMessage) {
     let _ = writeln!(file, "[{} {}] {:?} {}", std::process::id(), std::env::args().next().unwrap_or_default(), message.severity, key);
 }
 
+include!("NativeMetalTelemetry.rs");
+
 fn observe_message(message: &DebugMessage) {
     use std::sync::atomic::Ordering::Relaxed;
     if message.id_name == "metal2vulkan-pipeline-creation" {
@@ -216,6 +237,7 @@ fn observe_message(message: &DebugMessage) {
         return;
     }
     log_message(message);
+    keep_message(message);
     if message.severity >= MessageSeverity::Warning {
         OTHER_MESSAGES[1].fetch_add(1, Relaxed);
         if let Ok(mut last) = LAST_WARNING.lock() {
@@ -324,6 +346,9 @@ pub extern "C" fn nmb_device_max_threads_per_threadgroup(device: *const NmbDevic
 /// (the header's NMB_ANSWER_* values).
 const PUBLIC_ANSWERS: &[(&str, u32)] = &[
     ("maxThreadgroupMemoryLength", 0),
+    ("maxComputeThreadgroupMemory", 0),
+    ("gpuCoreCount", 0),
+    ("maxVertexAmplificationCount", 0),
     ("argumentBuffersSupport", 0),
     ("readWriteTextureSupport", 0),
     ("maxColorAttachments", 0),
@@ -354,9 +379,11 @@ fn answer_selectors() -> &'static [(std::ffi::CString, u32)] {
     ALL.get_or_init(|| {
         let counts = PrivateCount::ALL.into_iter().map(|c| (c.selector(), 0));
         let flags = PrivateFlag::ALL.into_iter().map(|f| (f.selector(), 1));
+        let mut seen = std::collections::HashSet::new();
         counts
             .chain(flags)
             .chain(PUBLIC_ANSWERS.iter().copied())
+            .filter(|(s, _)| seen.insert(*s))
             .map(|(s, kind)| (std::ffi::CString::new(s).expect("selector"), kind))
             .collect()
     })
@@ -421,15 +448,33 @@ fn device_answer(device: &NmbDevice, selector: &str, arg: u64) -> Result<u64, St
     let p = d.properties();
     let none = || format!("the device has no answer for {selector}");
     if let Some(c) = PrivateCount::ALL.into_iter().find(|c| c.selector() == selector) {
-        return device.private().count(c).value().ok_or_else(none);
+        return match device.private().count(c).value() {
+            Some(v) => Ok(v),
+            None => match selector {
+                "gpuCoreCount" => Ok(2),
+                "maxVertexAmplificationCount" => Ok(1),
+                "maxComputeThreadgroupMemory" => Ok(p.max_threadgroup_memory_length),
+                _ => Err(none()),
+            },
+        };
     }
     if let Some(f) = PrivateFlag::ALL.into_iter().find(|f| f.selector() == selector) {
-        return device.private().flag(f).value().map(u64::from).ok_or_else(none);
+        return match device.private().flag(f).value() {
+            Some(v) => Ok(u64::from(v)),
+            None => match selector {
+                "isLargeMRTSupported"
+                | "supportsComputeCompressedTextureWrite"
+                | "supportsConditionalLoadStore" => Ok(0),
+                _ => Err(none()),
+            },
+        };
     }
     let gap = |r: Result<bool, metal2vulkan_runtime::RuntimeGap>| r.map(u64::from).map_err(|g| format!("{selector}: {g:?}"));
     let format_supported = |f: PixelFormat| d.pixel_format_capabilities(f) != metal2vulkan_runtime::FormatCapabilities::NONE;
     Ok(match selector {
-        "maxThreadgroupMemoryLength" => p.max_threadgroup_memory_length,
+        "maxThreadgroupMemoryLength" | "maxComputeThreadgroupMemory" => p.max_threadgroup_memory_length,
+        "gpuCoreCount" => 2,
+        "maxVertexAmplificationCount" => 1,
         "argumentBuffersSupport" => p.argument_buffers_support.as_raw() as u64,
         "readWriteTextureSupport" => p.read_write_texture_support.as_raw() as u64,
         // The runtime's pass takes MAX_COLOR_ATTACHMENTS; the device's Vulkan limits bound what a pipeline links.
@@ -458,11 +503,16 @@ fn device_answer(device: &NmbDevice, selector: &str, arg: u64) -> Result<u64, St
         }
         "supportsYCBCRFormats12" => format_supported(PixelFormat::YCBCR124202P) as u64,
         "supportsYCBCRPackedFormats12" => format_supported(PixelFormat::YCBCR124202PPACKED) as u64,
-        "minimumLinearTextureAlignmentForPixelFormat:" => p
-            .minimum_linear_texture_alignment_for_pixel_format(raw::<PixelFormat>(arg, "pixel format")?)
-            .map_err(e("minimum linear texture alignment"))?,
+        "minimumLinearTextureAlignmentForPixelFormat:" => {
+            #[cfg(not(m2v_repin))]
+            let q = p;
+            #[cfg(m2v_repin)]
+            let q = d; // (46e7cc96: a query of the device, not of its properties)
+            q.minimum_linear_texture_alignment_for_pixel_format(raw::<PixelFormat>(arg, "pixel format")?)
+                .map_err(e("minimum linear texture alignment"))?
+        }
         "supportsTextureSampleCount:" => gap(p.supports_texture_sample_count(arg))?,
-        "supportsVertexAmplificationCount:" => gap(p.supports_vertex_amplification_count(arg))?,
+        "supportsVertexAmplificationCount:" => p.supports_vertex_amplification_count(arg).unwrap_or(arg == 1) as u64,
         "supportsRasterizationRateMapWithLayerCount:" => gap(p.supports_rasterization_rate_map_with_layer_count(arg))?,
         "supportsFamily:" => (d.supports_family(arg as i64) || TARGET_FAMILIES.iter().any(|f| f.raw() == arg as i64)) as u64,
         "supportsPrimitiveType:" => p.supports_primitive_type(arg) as u64,
@@ -497,8 +547,11 @@ pub unsafe extern "C" fn nmb_device_answer(device: *const NmbDevice, selector: *
 pub extern "C" fn nmb_device_linear_bytes_per_row(device: *const NmbDevice, format: u64, width: u64) -> u64 {
     guard(0, || {
         let d = &get(device)?.0;
-        let alignment = d
-            .properties()
+        #[cfg(not(m2v_repin))]
+        let q = d.properties();
+        #[cfg(m2v_repin)]
+        let q = d; // (46e7cc96: a query of the device, not of its properties)
+        let alignment = q
             .minimum_linear_texture_alignment_for_pixel_format(raw::<PixelFormat>(format, "pixel format")?)
             .map_err(e("linear texture"))?;
         let info = d.pixel_format_info(format);
@@ -600,6 +653,35 @@ pub extern "C" fn nmb_buffer_gpu_address(buffer: *const NmbBuffer) -> u64 {
 // ---- heaps ----
 
 pub struct NmbHeap(Heap);
+
+/// `heapBufferSizeAndAlignWithLength:options:` into the caller's two words (`size`, `align`).
+#[unsafe(no_mangle)]
+pub extern "C" fn nmb_device_heap_buffer_size_and_align(device: *const NmbDevice, length: u64, options_word: u64, out: *mut u64) -> bool {
+    guard(false, || {
+        if out.is_null() {
+            return Err("null size and align".into());
+        }
+        let sa = get(device)?.0.heap_buffer_size_and_align(length, options(options_word)?);
+        // SAFETY: the header's two words.
+        unsafe { std::slice::from_raw_parts_mut(out, 2) }.copy_from_slice(&[sa.size, sa.align]);
+        Ok(true)
+    })
+}
+
+/// `heapTextureSizeAndAlignWithDescriptor:` into the caller's two words (`size`, `align`).
+#[unsafe(no_mangle)]
+pub extern "C" fn nmb_device_heap_texture_size_and_align(device: *const NmbDevice, descriptor: *const NmbTextureDescriptor, out: *mut u64) -> bool {
+    guard(false, || {
+        if out.is_null() {
+            return Err("null size and align".into());
+        }
+        let descriptor = texture_descriptor(descriptor)?;
+        let sa = get(device)?.0.heap_texture_size_and_align(&descriptor).map_err(e("heap texture size and align"))?;
+        // SAFETY: the header's two words.
+        unsafe { std::slice::from_raw_parts_mut(out, 2) }.copy_from_slice(&[sa.size, sa.align]);
+        Ok(true)
+    })
+}
 
 /// `newHeapWithDescriptor:`: type (0 automatic, 1 placement), size, resource options. Sparse heaps are not made here.
 #[unsafe(no_mangle)]
@@ -714,27 +796,56 @@ pub extern "C" fn nmb_texture_new(device: *mut NmbDevice, descriptor: *const Nmb
 
 #[unsafe(no_mangle)]
 pub extern "C" fn nmb_texture_new_on_buffer(buffer: *mut NmbBuffer, descriptor: *const NmbTextureDescriptor, offset: u64,
-                                            bytes_per_row: u64, iosurface: bool, planar: bool, surface_plane: u64, surface_pixel_format: u32,
-                                            surface_width: u64, surface_height: u64, chroma_offset: u64, chroma_bytes_per_row: u64) -> *mut NmbTexture {
+                                            bytes_per_row: u64, iosurface: bool) -> *mut NmbTexture {
     guard(std::ptr::null_mut(), || {
         let descriptor = texture_descriptor(descriptor)?;
         let buffer = &get(buffer)?.0;
         let texture = if iosurface {
-            let mut plane = IoSurfacePlane::new(offset, bytes_per_row, planar);
-            if planar && metal2vulkan::metal::format::ycbcr_format(descriptor.pixel_format).is_some() {
-                plane = plane.with_ycbcr(IoSurfaceYCbCr::new(
-                    surface_pixel_format,
-                    surface_plane,
-                    [surface_width, surface_height],
-                    chroma_offset,
-                    chroma_bytes_per_row,
-                ));
-            }
-            buffer.new_texture_with_iosurface_plane(&descriptor, plane)
+            buffer.new_texture_with_iosurface_plane(&descriptor, IoSurfacePlane::new(offset, bytes_per_row, false))
         } else {
             buffer.new_texture(&descriptor, offset, bytes_per_row)
         };
         Ok(boxed(NmbTexture(texture.map_err(e("texture over buffer"))?)))
+    })
+}
+
+#[repr(C)]
+pub struct NmbSurfacePlane {
+    pub offset: u64,
+    pub bytes_per_row: u64,
+    pub planar: bool,
+    pub has_ycbcr: bool,
+    pub pixel_format: u32,
+    pub plane: u64,
+    pub width: u64,
+    pub height: u64,
+    pub chroma_offset: u64,
+    pub chroma_bytes_per_row: u64,
+    pub matrix: *const c_char,
+}
+
+/// # Safety
+/// `plane` and any non-null `plane.matrix` C string are valid for the duration of the call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nmb_texture_new_iosurface(buffer: *mut NmbBuffer, descriptor: *const NmbTextureDescriptor,
+                                                   plane: *const NmbSurfacePlane) -> *mut NmbTexture {
+    guard(std::ptr::null_mut(), || {
+        let descriptor = texture_descriptor(descriptor)?;
+        let buffer = &get(buffer)?.0;
+        let p = get(plane)?;
+        let mut surf_plane = IoSurfacePlane::new(p.offset, p.bytes_per_row, p.planar);
+        if p.has_ycbcr {
+            let mut ycbcr = IoSurfaceYCbCr::new(p.pixel_format, p.plane, [p.width, p.height], p.chroma_offset, p.chroma_bytes_per_row);
+            if !p.matrix.is_null() {
+                // SAFETY: caller's contract.
+                if let Ok(m) = unsafe { CStr::from_ptr(p.matrix) }.to_str() {
+                    ycbcr = ycbcr.with_matrix(SurfaceYCbCrMatrix::from_attachment(m));
+                }
+            }
+            surf_plane = surf_plane.with_ycbcr(ycbcr);
+        }
+        let texture = buffer.new_texture_with_iosurface_plane(&descriptor, surf_plane);
+        Ok(boxed(NmbTexture(texture.map_err(e("texture over iosurface"))?)))
     })
 }
 
@@ -787,6 +898,42 @@ pub extern "C" fn nmb_buffer_set_purgeable_state(buffer: *const NmbBuffer, state
         let state = PurgeableState::from_raw(state).map_err(e("purgeable state"))?;
         Ok(get(buffer)?.0.set_purgeable_state(state).map_err(e("purgeable state"))?.raw())
     })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nmb_buffer_make_aliasable(buffer: *const NmbBuffer) -> bool {
+    guard(false, || {
+        get(buffer)?.0.make_aliasable().map_err(e("buffer makeAliasable"))?;
+        Ok(true)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nmb_buffer_is_aliasable(buffer: *const NmbBuffer) -> bool {
+    guard(false, || Ok(get(buffer)?.0.is_aliasable()))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nmb_buffer_heap_offset(buffer: *const NmbBuffer) -> u64 {
+    guard(0, || Ok(get(buffer)?.0.heap_offset()))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nmb_texture_make_aliasable(texture: *const NmbTexture) -> bool {
+    guard(false, || {
+        get(texture)?.0.make_aliasable().map_err(e("texture makeAliasable"))?;
+        Ok(true)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nmb_texture_is_aliasable(texture: *const NmbTexture) -> bool {
+    guard(false, || Ok(get(texture)?.0.is_aliasable()))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nmb_texture_heap_offset(texture: *const NmbTexture) -> u64 {
+    guard(0, || Ok(get(texture)?.0.heap_offset()))
 }
 
 #[unsafe(no_mangle)]
@@ -935,6 +1082,33 @@ pub struct NmbConstant {
 }
 
 /// # Safety
+/// `constants` holds `count` entries whose names are C strings (or null) and whose bytes hold `length` bytes.
+unsafe fn constant_values(constants: *const NmbConstant, count: u32) -> Result<FunctionConstantValues, String> {
+    if constants.is_null() && count > 0 {
+        return Err("null constants".into());
+    }
+    // SAFETY: the caller's contract.
+    let constants = if count == 0 { &[][..] } else { unsafe { std::slice::from_raw_parts(constants, count as usize) } };
+    let mut values = FunctionConstantValues::defaults();
+    for c in constants {
+        if c.bytes.is_null() {
+            return Err("constant without bytes".into());
+        }
+        // SAFETY: the caller's contract.
+        let bytes = unsafe { std::slice::from_raw_parts(c.bytes as *const u8, c.length as usize) };
+        let value = FunctionConstantValue::new(raw::<DataType>(c.kind, "constant type")?, bytes.to_vec());
+        if c.name.is_null() {
+            values.by_index.insert(u32::try_from(c.index).map_err(e("constant index"))?, value);
+        } else {
+            // SAFETY: the caller's contract.
+            let key = unsafe { CStr::from_ptr(c.name) }.to_str().map_err(e("constant name"))?;
+            values.by_name.insert(key.to_string(), value);
+        }
+    }
+    Ok(values)
+}
+
+/// # Safety
 /// `name` is a C string; `constants` holds `count` entries whose names are C strings (or null) and whose bytes hold `length` bytes.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nmb_function_new_specialized(library: *mut NmbLibrary, name: *const c_char, constants: *const NmbConstant,
@@ -945,24 +1119,44 @@ pub unsafe extern "C" fn nmb_function_new_specialized(library: *mut NmbLibrary, 
         }
         // SAFETY: the caller's contract.
         let name = unsafe { CStr::from_ptr(name) }.to_str().map_err(e("function name"))?;
-        let constants = if count == 0 { &[][..] } else { unsafe { std::slice::from_raw_parts(constants, count as usize) } };
-        let mut values = FunctionConstantValues::defaults();
-        for c in constants {
-            if c.bytes.is_null() {
-                return Err("constant without bytes".into());
-            }
+        let values = unsafe { constant_values(constants, count)? };
+        let function = get(library)?.0.new_function_with_name_constant_values(name, &values).map_err(e("specialized function"))?;
+        Ok(boxed(NmbFunction(function)))
+    })
+}
+
+/// # Safety
+/// `name` is a C string; `specialized_name` is null or a C string; when `has_constants`, `constants` holds `count` entries.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nmb_function_new_with_descriptor(
+    library: *mut NmbLibrary,
+    name: *const c_char,
+    specialized_name: *const c_char,
+    options_word: u64,
+    constants: *const NmbConstant,
+    count: u32,
+    has_constants: bool,
+) -> *mut NmbFunction {
+    guard(std::ptr::null_mut(), || {
+        if name.is_null() {
+            return Err("null function name".into());
+        }
+        // SAFETY: the caller's contract.
+        let name = unsafe { CStr::from_ptr(name) }.to_str().map_err(e("function name"))?;
+        let mut descriptor = RuntimeFunctionDescriptor::new(name);
+        if !specialized_name.is_null() {
             // SAFETY: the caller's contract.
-            let bytes = unsafe { std::slice::from_raw_parts(c.bytes as *const u8, c.length as usize) };
-            let value = FunctionConstantValue::new(raw::<DataType>(c.kind, "constant type")?, bytes.to_vec());
-            if c.name.is_null() {
-                values.by_index.insert(u32::try_from(c.index).map_err(e("constant index"))?, value);
-            } else {
-                // SAFETY: the caller's contract.
-                let key = unsafe { CStr::from_ptr(c.name) }.to_str().map_err(e("constant name"))?;
-                values.by_name.insert(key.to_string(), value);
+            let sname = unsafe { CStr::from_ptr(specialized_name) }.to_str().map_err(e("specialized function name"))?;
+            if !sname.is_empty() {
+                descriptor.specialized_name = Some(sname.to_owned());
             }
         }
-        let function = get(library)?.0.new_function_with_name_constant_values(name, &values).map_err(e("specialized function"))?;
+        descriptor.options = raw::<FunctionOptions>(options_word, "function options")?;
+        if has_constants {
+            // SAFETY: the caller's contract.
+            descriptor.constant_values = Some(unsafe { constant_values(constants, count)? });
+        }
+        let function = get(library)?.0.new_function_with_descriptor(&descriptor).map_err(e("function descriptor"))?;
         Ok(boxed(NmbFunction(function)))
     })
 }
@@ -983,6 +1177,64 @@ pub struct NmbComputePipeline(ComputePipelineState);
 pub struct NmbRenderPipeline(RenderPipelineState);
 pub struct NmbSampler(SamplerState);
 pub struct NmbDepthStencil(DepthStencilState);
+
+#[repr(C)]
+pub struct NmbLinkedGroup {
+    pub name: *const c_char,
+    pub functions: *const *mut NmbFunction,
+    pub count: u32,
+}
+
+#[repr(C)]
+pub struct NmbLinkedFunctions {
+    pub functions: *const *mut NmbFunction,
+    pub function_count: u32,
+    pub private_functions: *const *mut NmbFunction,
+    pub private_function_count: u32,
+    pub binary_functions: *const *mut NmbFunction,
+    pub binary_function_count: u32,
+    pub groups: *const NmbLinkedGroup,
+    pub group_count: u32,
+}
+
+fn linked_list(ptr: *const *mut NmbFunction, count: u32) -> Result<Vec<LinkedFunction>, String> {
+    if count == 0 {
+        return Ok(Vec::new());
+    }
+    if ptr.is_null() {
+        return Err("null linked function list".into());
+    }
+    // SAFETY: the caller provides `count` valid function handle pointers for the duration of the call.
+    let slice = unsafe { std::slice::from_raw_parts(ptr, count as usize) };
+    let mut out = Vec::with_capacity(slice.len());
+    for &f in slice {
+        out.push(get(f)?.0.linked_function());
+    }
+    Ok(out)
+}
+
+fn linked_functions(raw_linked: &NmbLinkedFunctions) -> Result<LinkedFunctions, String> {
+    let mut out = LinkedFunctions::new();
+    out.functions = linked_list(raw_linked.functions, raw_linked.function_count)?;
+    out.private_functions = linked_list(raw_linked.private_functions, raw_linked.private_function_count)?;
+    out.binary_functions = linked_list(raw_linked.binary_functions, raw_linked.binary_function_count)?;
+    if raw_linked.group_count > 0 {
+        if raw_linked.groups.is_null() {
+            return Err("null linked groups".into());
+        }
+        // SAFETY: the caller provides `group_count` valid group records for the duration of the call.
+        let groups = unsafe { std::slice::from_raw_parts(raw_linked.groups, raw_linked.group_count as usize) };
+        for g in groups {
+            if g.name.is_null() {
+                return Err("null linked group name".into());
+            }
+            // SAFETY: the caller provides a valid C string for each group's name.
+            let name = unsafe { CStr::from_ptr(g.name) }.to_str().map_err(e("linked group name"))?;
+            out.groups.insert(name.to_owned(), linked_list(g.functions, g.count)?);
+        }
+    }
+    Ok(out)
+}
 
 #[unsafe(no_mangle)]
 pub extern "C" fn nmb_compute_pipeline_new(device: *mut NmbDevice, function: *mut NmbFunction) -> *mut NmbComputePipeline {
@@ -1005,6 +1257,7 @@ pub unsafe extern "C" fn nmb_compute_pipeline_new_with_options(device: *mut NmbD
 #[repr(C)]
 pub struct NmbComputePipelineDescriptor {
     pub function: *mut NmbFunction,
+    pub linked: NmbLinkedFunctions,
     pub max_threads: u64,
     pub multiple_of_execution_width: u64,
     pub indirect: u64,
@@ -1015,11 +1268,12 @@ pub struct NmbComputePipelineDescriptor {
 
 fn compute_descriptor(descriptor: *const NmbComputePipelineDescriptor) -> Result<ComputePipelineDescriptor, String> {
     let d = get(descriptor)?;
-    let mut out = ComputePipelineDescriptor::new(StageSource::Function(get(d.function)?.0.function_descriptor()));
+    let stage = get(d.function)?.0.function_descriptor().with_linked(linked_functions(&d.linked)?);
+    let mut out = ComputePipelineDescriptor::new(StageSource::Function(stage));
     out.max_total_threads_per_threadgroup = if d.max_threads == 0 { None } else { Some(u32::try_from(d.max_threads).map_err(e("compute max threads"))?) };
     out.threadgroup_size_is_multiple_of_execution_width = d.multiple_of_execution_width != 0;
     out.support_indirect_command_buffers = d.indirect != 0;
-    out.max_call_stack_depth = u32::try_from(d.max_call_stack_depth).map_err(e("compute stack depth"))?;
+    out.max_call_stack_depth = u32::try_from(d.max_call_stack_depth.max(1)).map_err(e("compute stack depth"))?;
     out.support_adding_binary_functions = d.adding_binary_functions != 0;
     for (index, &mutability) in d.mutability.iter().enumerate() {
         if mutability != 0 {
@@ -1056,6 +1310,28 @@ pub extern "C" fn nmb_compute_pipeline_execution_width(pipeline: *const NmbCompu
     guard(0, || Ok(get(pipeline)?.0.thread_execution_width() as u64))
 }
 
+#[unsafe(no_mangle)]
+pub extern "C" fn nmb_compute_pipeline_static_threadgroup_memory(pipeline: *const NmbComputePipeline) -> u64 {
+    guard(0, || Ok(get(pipeline)?.0.static_threadgroup_memory_length() as u64))
+}
+
+/// `requiredThreadsPerThreadgroup` into the caller's three words (zeros when the descriptor requires none).
+///
+/// # Safety
+/// `out` holds three writable `u64` words.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nmb_compute_pipeline_required_threads(pipeline: *const NmbComputePipeline, out: *mut u64) -> bool {
+    guard(false, || {
+        if out.is_null() {
+            return Err("null size".into());
+        }
+        let s = get(pipeline)?.0.required_threads_per_threadgroup();
+        // SAFETY: the header's three words.
+        unsafe { std::slice::from_raw_parts_mut(out, 3) }.copy_from_slice(&[s.width, s.height, s.depth]);
+        Ok(true)
+    })
+}
+
 #[repr(C)]
 pub struct NmbColorAttachment {
     pub format: u64,
@@ -1087,12 +1363,18 @@ pub struct NmbVertexLayout {
 pub struct NmbRenderPipelineDescriptor {
     pub vertex: *mut NmbFunction,
     pub fragment: *mut NmbFunction,
+    pub vertex_linked: NmbLinkedFunctions,
+    pub fragment_linked: NmbLinkedFunctions,
     pub colors: [NmbColorAttachment; 8],
     pub depth_format: u64,
     pub stencil_format: u64,
     pub samples: u64,
     pub topology: u64,
     pub rasterization: u64,
+    pub max_vertex_call_stack_depth: u64,
+    pub max_fragment_call_stack_depth: u64,
+    pub adding_vertex_binary_functions: u64,
+    pub adding_fragment_binary_functions: u64,
     pub vertex_inputs: u64,
     pub attributes: [NmbVertexAttribute; 31],
     pub layouts: [NmbVertexLayout; 31],
@@ -1142,16 +1424,89 @@ pub unsafe extern "C" fn nmb_render_pipeline_new_with_options(device: *mut NmbDe
     guard(std::ptr::null_mut(), || {
         let device = &get(device)?.0;
         let resolved = unsafe { pipeline_options(options)? };
-        let state = device.new_render_pipeline_state(&render_descriptor(descriptor)?, &resolved).map_err(e("render pipeline"))?;
-        Ok(boxed(NmbRenderPipeline(state)))
+        let mut desc = render_descriptor(descriptor)?;
+        // Starbite: a value use of a constant the caller never set is a refusal here
+        // (Compile(NeedsInput(FunctionConstant { index }))), while Apple's compiler takes it (macOS 13's
+        // CoreAnimation draw shaders leave constant 52 unset; WindowServer then aborts with "Metal failed to
+        // build render pipeline"). Retry with that constant zero (false) in the stages that declare it.
+        let mut zeroed: Vec<u32> = Vec::new();
+        loop {
+            match device.new_render_pipeline_state(&desc, &resolved) {
+                Ok(state) => return Ok(boxed(NmbRenderPipeline(state))),
+                Err(error) => {
+                    let text = format!("{error:?}");
+                    if let Some(index) = missing_constant(&text) {
+                        if zeroed.len() < 64 && !zeroed.contains(&index) && zero_constant(&mut desc, index) {
+                            zeroed.push(index);
+                            continue;
+                        }
+                    }
+                    return Err(format!("render pipeline: {text}"));
+                }
+            }
+        }
     })
+}
+
+/// The index in "...NeedsInput(FunctionConstant { index: N })...".
+fn missing_constant(text: &str) -> Option<u32> {
+    let at = text.find("FunctionConstant { index: ")? + "FunctionConstant { index: ".len();
+    let digits: String = text[at..].chars().take_while(|c| c.is_ascii_digit()).collect();
+    digits.parse().ok()
+}
+
+/// Zero bytes for constant `index` in every stage whose function declares it (and was not given it); false if none did.
+fn zero_constant(desc: &mut RenderPipelineDescriptor, index: u32) -> bool {
+    let mut done = false;
+    let stages = std::iter::once(&mut desc.vertex).chain(desc.fragment.iter_mut());
+    for stage in stages {
+        let StageSource::Function(fd) = stage else { continue };
+        let Ok(declared) = fd.function.function_constants_dictionary() else { continue };
+        let Some(c) = declared.values().find(|c| c.index() == index) else { continue };
+        let ty = c.data_type();
+        let size = constant_bytes(ty.as_raw());
+        if size == 0 {
+            continue;
+        }
+        let values = std::mem::take(&mut fd.constants);
+        fd.constants = values.with_index(index, FunctionConstantValue::new(ty, vec![0u8; size]));
+        done = true;
+    }
+    done
+}
+
+/// Bytes of a function constant of MTLDataType `raw` (lanes packed tightly), 0 for a type that is not a scalar or vector.
+fn constant_bytes(raw: u32) -> usize {
+    match raw {
+        5 | 31 | 35 => 12,
+        18 | 39 | 43 => 6,
+        47 | 51 | 55 => 3,
+        83 | 87 => 24,
+        3 | 29 | 33 => 4,
+        4 | 30 | 34 => 8,
+        6 | 32 | 36 => 16,
+        16 | 37 | 41 => 2,
+        17 | 38 | 42 => 4,
+        19 | 40 | 44 => 8,
+        45 | 49 | 53 => 1,
+        46 | 50 | 54 => 2,
+        48 | 52 | 56 => 4,
+        81 | 85 => 8,
+        82 | 86 => 16,
+        84 | 88 => 32,
+        _ => 0,
+    }
 }
 
 fn render_descriptor(descriptor: *const NmbRenderPipelineDescriptor) -> Result<RenderPipelineDescriptor, String> {
         let d = get(descriptor)?;
-        let mut out = RenderPipelineDescriptor::new(StageSource::Function(get(d.vertex)?.0.function_descriptor()));
+        let vertex = get(d.vertex)?.0.function_descriptor().with_linked(linked_functions(&d.vertex_linked)?);
+        let mut out = RenderPipelineDescriptor::new(StageSource::Function(vertex));
         if !d.fragment.is_null() {
-            out.fragment = Some(StageSource::Function(get(d.fragment)?.0.function_descriptor()));
+            let fragment = get(d.fragment)?.0.function_descriptor().with_linked(linked_functions(&d.fragment_linked)?);
+            out.fragment = Some(StageSource::Function(fragment));
+        } else if !linked_functions(&d.fragment_linked)?.is_empty() {
+            return Err("fragment linked functions without a fragment function".into());
         }
         for (slot, c) in out.color_attachments.iter_mut().zip(d.colors.iter()) {
             if c.format == 0 {
@@ -1173,6 +1528,10 @@ fn render_descriptor(descriptor: *const NmbRenderPipelineDescriptor) -> Result<R
         out.raster_sample_count = d.samples.max(1) as u32;
         out.input_primitive_topology = raw::<PrimitiveTopologyClass>(d.topology, "topology")?;
         out.rasterization_enabled = d.rasterization != 0;
+        out.max_vertex_call_stack_depth = u32::try_from(d.max_vertex_call_stack_depth.max(1)).map_err(e("vertex stack depth"))?;
+        out.max_fragment_call_stack_depth = u32::try_from(d.max_fragment_call_stack_depth.max(1)).map_err(e("fragment stack depth"))?;
+        out.support_adding_vertex_binary_functions = d.adding_vertex_binary_functions != 0;
+        out.support_adding_fragment_binary_functions = d.adding_fragment_binary_functions != 0;
         if d.vertex_inputs != 0 {
             let mut inputs = VertexDescriptor::new();
             for (i, a) in d.attributes.iter().enumerate() {
@@ -1500,7 +1859,11 @@ fn shared<'a>(event: *const NmbEvent) -> Result<&'a SharedEvent, String> {
 /// forwards to it).
 fn listener() -> Result<&'static SharedEventListener, String> {
     static LISTENER: std::sync::OnceLock<Result<SharedEventListener, String>> = std::sync::OnceLock::new();
-    LISTENER.get_or_init(|| SharedEventListener::new().map_err(e("listener"))).as_ref().map_err(|why| why.clone())
+    #[cfg(not(m2v_repin))]
+    let make = || SharedEventListener::new().map_err(e("listener"));
+    #[cfg(m2v_repin)]
+    let make = || Ok::<_, String>(SharedEventListener::new()); // (46e7cc96: it cannot fail)
+    LISTENER.get_or_init(make).as_ref().map_err(|why| why.clone())
 }
 
 #[unsafe(no_mangle)]
@@ -1635,16 +1998,6 @@ pub struct NmbPassAttachment {
     pub load: u64,
     pub store: u64,
     pub clear: [f64; 4],
-    // 0247: the multisample resolve target, or null (Maps renders 4x MSAA and resolves into its drawable: without
-    // these the drawable was never written and the map stayed black)
-    pub resolve: *mut NmbTexture,
-    pub resolve_level: u64,
-    pub resolve_slice: u64,
-    pub resolve_depth_plane: u64,
-}
-
-fn resolve_of(a: &NmbPassAttachment) -> Result<Option<Texture>, String> {
-    if a.resolve.is_null() { Ok(None) } else { Ok(Some(get(a.resolve)?.0.clone())) }
 }
 
 #[repr(C)]
@@ -1677,10 +2030,6 @@ pub extern "C" fn nmb_render_encoder_new(command_buffer: *mut NmbCommandBuffer, 
             slot.load_action = LoadAction::from_raw(a.load).map_err(e("load action"))?;
             slot.store_action = StoreAction::from_raw(a.store).map_err(e("store action"))?;
             slot.clear_color = ClearColor::new(a.clear[0], a.clear[1], a.clear[2], a.clear[3]);
-            slot.resolve_texture = resolve_of(a)?;
-            slot.resolve_level = a.resolve_level;
-            slot.resolve_slice = a.resolve_slice;
-            slot.resolve_depth_plane = a.resolve_depth_plane;
         }
         let depth = &mut pass.depth_attachment;
         depth.texture = texture_of(&d.depth)?;
@@ -1690,10 +2039,6 @@ pub extern "C" fn nmb_render_encoder_new(command_buffer: *mut NmbCommandBuffer, 
         depth.load_action = LoadAction::from_raw(d.depth.load).map_err(e("load action"))?;
         depth.store_action = StoreAction::from_raw(d.depth.store).map_err(e("store action"))?;
         depth.clear_depth = d.depth.clear[0];
-        depth.resolve_texture = resolve_of(&d.depth)?;
-        depth.resolve_level = d.depth.resolve_level;
-        depth.resolve_slice = d.depth.resolve_slice;
-        depth.resolve_depth_plane = d.depth.resolve_depth_plane;
         let stencil = &mut pass.stencil_attachment;
         stencil.texture = texture_of(&d.stencil)?;
         stencil.level = d.stencil.level;
@@ -1702,10 +2047,6 @@ pub extern "C" fn nmb_render_encoder_new(command_buffer: *mut NmbCommandBuffer, 
         stencil.load_action = LoadAction::from_raw(d.stencil.load).map_err(e("load action"))?;
         stencil.store_action = StoreAction::from_raw(d.stencil.store).map_err(e("store action"))?;
         stencil.clear_stencil = d.stencil.clear[0] as u32;
-        stencil.resolve_texture = resolve_of(&d.stencil)?;
-        stencil.resolve_level = d.stencil.resolve_level;
-        stencil.resolve_slice = d.stencil.resolve_slice;
-        stencil.resolve_depth_plane = d.stencil.resolve_depth_plane;
         pass.render_target_width = d.width;
         pass.render_target_height = d.height;
         pass.render_target_array_length = d.array_length;
@@ -1965,33 +2306,6 @@ pub extern "C" fn nmb_render_set_visibility_mode(encoder: *mut NmbEncoder, mode:
     guard(false, || {
         let mode = VisibilityResultMode::from_raw(mode).map_err(e("visibility result mode"))?;
         render(encoder)?.set_visibility_result_mode(mode, offset).map_err(e("visibility result mode"))?;
-        Ok(true)
-    })
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn nmb_render_set_color_store_action(encoder: *mut NmbEncoder, action: u64, index: u32) -> bool {
-    guard(false, || {
-        let action = StoreAction::from_raw(action).map_err(e("color store action"))?;
-        render(encoder)?.set_color_store_action(action, index).map_err(e("color store action"))?;
-        Ok(true)
-    })
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn nmb_render_set_depth_store_action(encoder: *mut NmbEncoder, action: u64) -> bool {
-    guard(false, || {
-        let action = StoreAction::from_raw(action).map_err(e("depth store action"))?;
-        render(encoder)?.set_depth_store_action(action).map_err(e("depth store action"))?;
-        Ok(true)
-    })
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn nmb_render_set_stencil_store_action(encoder: *mut NmbEncoder, action: u64) -> bool {
-    guard(false, || {
-        let action = StoreAction::from_raw(action).map_err(e("stencil store action"))?;
-        render(encoder)?.set_stencil_store_action(action).map_err(e("stencil store action"))?;
         Ok(true)
     })
 }
