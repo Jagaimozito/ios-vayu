@@ -1,7 +1,37 @@
 diff --git a/iokit/Kernel/hakios.gpu.cpp b/iokit/Kernel/hakios.gpu.cpp
 --- a/iokit/Kernel/hakios.gpu.cpp
 +++ b/iokit/Kernel/hakios.gpu.cpp
-@@ -445,8 +445,10 @@
+@@ -395,6 +395,13 @@
+ 
+ OSDefineMetaClassAndStructors(IOAcceleratorES, IOService);
+ 
++class AGXAccelerator : public IOAcceleratorES
++{
++	OSDeclareDefaultStructors(AGXAccelerator);
++};
++
++OSDefineMetaClassAndStructors(AGXAccelerator, IOAcceleratorES);
++
+ void
+ HakiosAcceleratorStart(void)
+ {
+@@ -413,13 +420,13 @@
+ 		IOLog("HakiosGPU: metal=%u: no platform to publish the IOAcceleratorES on\n", metal);
+ 		return;
+ 	}
+-	accelerator = OSTypeAlloc(IOAcceleratorES);
++	accelerator = OSTypeAlloc(AGXAccelerator);
+ 	if (accelerator == NULL || !accelerator->init() || !accelerator->attach(provider)) {
+ 		OSSafeReleaseNULL(accelerator);
+ 		IOLog("HakiosGPU: cannot publish the IOAcceleratorES\n");
+ 		return;
+ 	}
+-	accelerator->setName("HakiosAccelerator");
++	accelerator->setName("AGXAccelerator");
+ 	accelerator->setProperty("MetalPluginName", "HakiosMetal");
+ 	accelerator->setProperty("MetalPluginClassName", "HakiosMetalDevice");
+ 	accelerator->setProperty("IOGLBundleName", "HakiosMetal");          /* (as Scion's StarbiteAccelerator, iOS 26/27) */
+@@ -445,8 +452,10 @@
  	if (!gpu->start(provider)) {
  		gpu->detach(provider);
  		IOLog("HakiosGPU: the service did not start\n");
