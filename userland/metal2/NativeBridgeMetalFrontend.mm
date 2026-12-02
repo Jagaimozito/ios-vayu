@@ -267,6 +267,13 @@ NB_RESOURCE_SPI
 // caller-owned no-copy buffers do not enter this cache.
 static NSMapTable<NSValue *,NBBuffer *> *gSurfaceImports;
 static std::mutex gSurfaceImportLock;
+static void *gHakiosImportBase;
+static uint32_t gHakiosImportSid;
+extern "C" __attribute__((visibility("default"), used))
+uint32_t hakios_lookup_import_surface(void *base) {
+ return (base && base == gHakiosImportBase) ? gHakiosImportSid : 0;
+}
+
 static NBBuffer *surfaceBuffer(IOSurfaceRef surface,void *base,size_t bytes) {
  struct Key {uint64_t identity,address,bytes;};
  const Key value={IOSurfaceGetID(surface),(uintptr_t)base,bytes};
@@ -275,7 +282,9 @@ static NBBuffer *surfaceBuffer(IOSurfaceRef surface,void *base,size_t bytes) {
  if(!gSurfaceImports)gSurfaceImports=[NSMapTable strongToWeakObjectsMapTable];
  NBBuffer *buffer=key?[gSurfaceImports objectForKey:key]:nil;
  if(buffer)return buffer;
+ gHakiosImportBase=base;gHakiosImportSid=(uint32_t)value.identity;
  NmbBuffer *handle=nmb_buffer_new_no_copy(gDevice,base,bytes,MTLResourceStorageModeShared);
+ gHakiosImportBase=nullptr;gHakiosImportSid=0;
  if(!handle){NBLOG(@"native-metal: surface import refused: %@",lastError());return nil;}
  buffer=[NBBuffer new];buffer.handle=handle;buffer.options=MTLResourceStorageModeShared;
  buffer.surfaceOwner=(IOSurfaceRef)CFRetain(surface);
