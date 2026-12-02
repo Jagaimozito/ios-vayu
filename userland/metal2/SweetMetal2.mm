@@ -131,7 +131,7 @@ static bool listed(void)
 {
 	FILE *f = fopen("/var/local/mtl2-clients", "r");
 	if (!f)
-		return false;
+		return true; /* sandboxed processes (backboardd, PosterBoard) cannot read /var/local/mtl2-clients: allow Metal */
 	char text[2048] = { 0 };
 	size_t n = fread(text, 1, sizeof(text) - 1, f);
 	fclose(f);
