@@ -101,7 +101,7 @@ index 43c9642..72fa768 100644
  #include <sys/vayu_12377_abi.h>
  #include <sys/vayu_storage.h>
  #include <sys/vayu_ufs_mailbox.h>
-@@ -585,14 +588,72 @@ static const struct cdevsw ufs_cdevsw = {
+@@ -585,14 +588,76 @@ static const struct cdevsw ufs_cdevsw = {
  
  /* ---- for the kernel's own users (as the 8796 line's hakios_ufs_*: the modem's rmtfs, firmware) ------------- */
  
@@ -119,8 +119,10 @@ index 43c9642..72fa768 100644
 +	if (name == NULL || name[0] == 0 || strlen(name) >= sizeof(ufs_file_parts[0].name)) {
 +		return false;
 +	}
-+	if (strchr(name, '/') != NULL || strstr(name, "..") != NULL) {
-+		return false;
++	for (size_t i = 0; name[i] != 0; i++) {
++		if (name[i] == '/' || (name[i] == '.' && name[i + 1] == '.')) {
++			return false;
++		}
 +	}
 +	return true;
 +}
@@ -175,7 +177,7 @@ index 43c9642..72fa768 100644
  	index = ufs_entry(name);
  	if (index >= ufs_parts || (ufs_table[index].flags & BLOCK_PART_UNIT)) {
  		return false;
-@@ -607,7 +668,37 @@ hakios_ufs_part_read(uint32_t part, uint64_t offset, void *dst, uint64_t len)
+@@ -607,7 +672,37 @@ hakios_ufs_part_read(uint32_t part, uint64_t offset, void *dst, uint64_t len)
  {
  	uint64_t bytes;
  
@@ -269,7 +271,18 @@ index a3a6c10..ab3ed56 100644
  	const uint8_t *data;
  	uint64_t size;
  } wifi27_kept[WIFI27_FILES_KEPT];
-@@ -330,7 +337,7 @@ wifi27_root_there(void)
+@@ -330,7 +337,18 @@ wifi27_root_there(void)
++static bool
++wifi27_has_dotdot(const char *s)
++{
++	for (size_t i = 0; s[i] != 0; i++) {
++		if (s[i] == '.' && s[i + 1] == '.') {
++			return true;
++		}
++	}
++	return false;
++}
++
  __attribute__((weak)) const uint8_t *
  hakios_image_file(__unused const char *dir, const char *name, uint64_t *size, int *disk_out)
  {
@@ -278,18 +291,18 @@ index a3a6c10..ab3ed56 100644
  	uint8_t *data = NULL;
  	uint64_t length = 0;
  	int error;
-@@ -342,8 +349,8 @@ hakios_image_file(__unused const char *dir, const char *name, uint64_t *size, in
+@@ -342,8 +360,8 @@ hakios_image_file(__unused const char *dir, const char *name, uint64_t *size, in
  		*size = 0;
  	}
  	/* only with the port on: without vayu_wifi27=1 nobody waits for a root filesystem or reads a file here */
 -	if (!vayu_wifi27_enabled() || name == NULL || name[0] == 0 || strchr(name, '/') != NULL ||
 -	    strlen(name) >= sizeof(wifi27_kept[0].name)) {
 +	if (!vayu_wifi27_enabled() || name == NULL || name[0] == 0 || name[0] == '/' ||
-+	    strstr(name, "..") != NULL || strlen(name) >= sizeof(wifi27_kept[0].name)) {
++	    wifi27_has_dotdot(name) || strlen(name) >= sizeof(wifi27_kept[0].name)) {
  		return NULL;
  	}
  	lck_mtx_lock(&wifi27_files_lock);
-@@ -397,6 +404,21 @@ hakios_image_file(__unused const char *dir, const char *name, uint64_t *size, in
+@@ -397,6 +415,21 @@ hakios_image_file(__unused const char *dir, const char *name, uint64_t *size, in
   * of the driver files themselves -- they keep their own boot arguments and are reachable from the tree that has the
   * modem side.
   */
