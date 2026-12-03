@@ -217,7 +217,7 @@ index 43c9642..72fa768 100644
  	}
  	bytes = ufs_part_bytes(part);
 diff --git a/bsd/dev/vayu_wifi.c b/bsd/dev/vayu_wifi.c
-index f97142c..9ecabdb 100644
+index f97142c..fc010f3 100644
 --- a/bsd/dev/vayu_wifi.c
 +++ b/bsd/dev/vayu_wifi.c
 @@ -3993,7 +3993,7 @@ vayu_wifi_power_on(void)
@@ -229,7 +229,7 @@ index f97142c..9ecabdb 100644
  
  	wifi_pre_modem_seen = true;
  	PE_parse_boot_argn("vayu_wifi_qdss", &qdss, sizeof(qdss));
-@@ -5115,7 +5115,9 @@ vayu_wifi_start(struct vayu_qrtr *q, uint32_t listen_s)
+@@ -5115,7 +5115,10 @@ vayu_wifi_start(struct vayu_qrtr *q, uint32_t listen_s)
  		say("vayu-wifi: already started\n");
  		return;
  	}
@@ -237,6 +237,7 @@ index f97142c..9ecabdb 100644
 +	wifi_level = 2;
 +	wifi_smmu = 1;
 +	wifi_ce = 1;
++	wifi_mac = 1;
  	wifi_hostcap = 1;
  	wifi_cap = 1;
  	wifi_bdf = 1;
@@ -429,6 +430,25 @@ index f45679d..73487ed 100644
  	char ssid[sizeof(target_ssid) + 1];
  	char tail[8];
  
+diff --git a/bsd/dev/vayu_wifi_wmi.c b/bsd/dev/vayu_wifi_wmi.c
+index 459318f..1fc0fc1 100644
+--- a/bsd/dev/vayu_wifi_wmi.c
++++ b/bsd/dev/vayu_wifi_wmi.c
+@@ -245,6 +245,14 @@ ready_event(const uint8_t *p, uint32_t len)
+ 			for (i = 0; i < 6; i++) {
+ 				wmi.mac[i] = v[24 + i];
+ 			}
++			if ((wmi.mac[0] | wmi.mac[1] | wmi.mac[2] | wmi.mac[3] | wmi.mac[4] | wmi.mac[5]) == 0) {
++				static const uint8_t fb_mac[6] = { 0x02, 0x50, 0x49, 0x58, 0x45, 0x4c };
++
++				for (i = 0; i < 6; i++) {
++					wmi.mac[i] = fb_mac[i];
++				}
++				env->log("vayu-wifi: wmi: READY had zero MAC; using fallback 02:50:49:58:45:4c\n");
++			}
+ 			wmi.ready_status = rd32(v + 32);
+ 			wmi.ready_word9 = l >= 40 ? rd32(v + 36) : 0xffffffffU;
+ 			wmi.ready = true;
 diff --git a/iokit/conf/files b/iokit/conf/files
 index 0bb870a..e0b8a89 100644
 --- a/iokit/conf/files

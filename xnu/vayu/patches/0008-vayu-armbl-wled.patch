@@ -1,8 +1,8 @@
 diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
-index 4c171a7..7f567b9 100644
+index 4c171a7..1cf5b16 100644
 --- a/iokit/Kernel/arm/SweetFramebuffer.cpp
 +++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
-@@ -3913,6 +3913,56 @@ public:
+@@ -3913,6 +3913,65 @@ public:
  OSDefineMetaClassAndStructors(AppleARMBacklight, IOService);
  
  static uint32_t sweet_fb_vayu_bl_said;
@@ -11,18 +11,27 @@ index 4c171a7..7f567b9 100644
 +static uint32_t sweet_fb_vayu_bl_last_permille;
 +
 +static uint32_t
-+sweet_fb_vayu_nits_to_permille(uint32_t nits_fixed)
++sweet_fb_vayu_nits_max(void)
 +{
 +	uint32_t nits_max = 500;
++
++	PE_parse_boot_argn("vayu_bright_nits", &nits_max, sizeof(nits_max));
++	if (nits_max == 0 || nits_max > 2000) {
++		nits_max = 500;
++	}
++	return nits_max;
++}
++
++static uint32_t
++sweet_fb_vayu_nits_to_permille(uint32_t nits_fixed)
++{
++	uint32_t nits_max;
 +	uint32_t p;
 +
 +	if (nits_fixed == 0) {
 +		return 0;
 +	}
-+	PE_parse_boot_argn("vayu_bright_nits", &nits_max, sizeof(nits_max));
-+	if (nits_max == 0 || nits_max > 2000) {
-+		nits_max = 500;
-+	}
++	nits_max = sweet_fb_vayu_nits_max();
 +	p = (uint32_t)(((uint64_t)nits_fixed * 1000ULL + ((uint64_t)nits_max << 15)) / ((uint64_t)nits_max << 16));
 +	if (p < 10) {
 +		p = 10;
@@ -59,7 +68,7 @@ index 4c171a7..7f567b9 100644
  
  IOReturn
  AppleARMBacklight::setProperties(OSObject *properties)
-@@ -3931,11 +3981,49 @@ AppleARMBacklight::setProperties(OSObject *properties)
+@@ -3931,11 +3990,50 @@ AppleARMBacklight::setProperties(OSObject *properties)
  	while (OSObject *next = keys->getNextObject()) {
  		const OSSymbol *key = OSDynamicCast(OSSymbol, next);
  		OSObject *value = key != NULL ? dict->getObject(key) : NULL;
@@ -81,19 +90,20 @@ index 4c171a7..7f567b9 100644
 +			if (bd != NULL) {
 +				OSNumber *nits_num = OSDynamicCast(OSNumber, bd->getObject("Nits"));
 +				OSNumber *br_num = OSDynamicCast(OSNumber, bd->getObject("Brightness"));
++				uint64_t nits_bits = (nits_num != NULL) ? nits_num->unsigned64BitValue() : 0ULL;
++				uint64_t br_bits = (br_num != NULL) ? br_num->unsigned64BitValue() : 0ULL;
++				uint32_t nits_max = sweet_fb_vayu_nits_max();
 +
-+				if (nits_num == NULL || nits_num->unsigned32BitValue() == 0) {
-+					nits_num = OSDynamicCast(OSNumber, bd->getObject("NitsPhysical"));
-+				}
-+				if (nits_num != NULL && nits_num->unsigned32BitValue() > 0) {
-+					log_permille = sweet_fb_vayu_nits_to_permille(nits_num->unsigned32BitValue());
-+				} else if (br_num != NULL && br_num->unsigned32BitValue() > 0) {
-+					uint32_t bv = br_num->unsigned32BitValue();
-+
-+					log_permille = (uint32_t)(((uint64_t)bv * 1000ULL + 32768ULL) >> 16);
-+					if (log_permille < 10) {
-+						log_permille = 10;
++				if (nits_bits == 0ULL) {
++					OSNumber *phys_num = OSDynamicCast(OSNumber, bd->getObject("NitsPhysical"));
++					if (phys_num != NULL) {
++						nits_bits = phys_num->unsigned64BitValue();
 +					}
++				}
++				if (nits_bits != 0ULL) {
++					log_permille = vayu_fb_brightness_permille(nits_bits, nits_max);
++				} else if (br_bits != 0ULL) {
++					log_permille = vayu_fb_brightness_permille(br_bits, nits_max);
 +				}
 +				log_src = "DisplayBrightness";
 +			}
@@ -110,7 +120,7 @@ index 4c171a7..7f567b9 100644
  			OSSerialize *s = OSSerialize::withCapacity(256);
  
  			sweet_fb_vayu_bl_said++;
-@@ -3943,11 +4031,9 @@ AppleARMBacklight::setProperties(OSObject *properties)
+@@ -3943,11 +4041,9 @@ AppleARMBacklight::setProperties(OSObject *properties)
  			    s != NULL && value->serialize(s) ? s->text() : value->getMetaClass()->getClassName());
  			OSSafeReleaseNULL(s);
  		}
