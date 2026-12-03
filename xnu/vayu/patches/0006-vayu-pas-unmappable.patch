@@ -1,0 +1,21 @@
+diff --git a/bsd/dev/vayu_pas.c b/bsd/dev/vayu_pas.c
+index 1d8cdab..a6fc27b 100644
+--- a/bsd/dev/vayu_pas.c
++++ b/bsd/dev/vayu_pas.c
+@@ -52,6 +52,7 @@
+ #include <vm/memory_types.h>
+ #include <sys/vayu_dma_compat.h>        /* ml_io_map(), ml_io_map_wcomb(), kvtophys(): A-K3's contract */
+ 
++extern vm_offset_t ml_io_map_unmappable(vm_offset_t phys_addr, vm_size_t size, unsigned int flags);
+ extern void ml_io_unmap(vm_offset_t addr, vm_size_t sz);    /* arm/machine_routines.h, not in the contract above */
+ extern void FlushPoC_DcacheRegion(vm_offset_t va, size_t length);   /* osfmk/arm64/caches_asm.s */
+ 
+@@ -2119,7 +2120,7 @@ image_write(struct vayu_rproc *rp)
+ 	say("%s: about to write the image into its memory (%#x, %#x bytes; nobody's until TrustZone starts it) and read it back\n",
+ 	    rp->name, rp->memory, rp->memory_size);
+ 	hold();
+-	memory = (volatile uint8_t *)ml_io_map_wcomb(rp->memory, rp->memory_size);
++	memory = (volatile uint8_t *)ml_io_map_unmappable(rp->memory, rp->memory_size, VM_WIMG_WCOMB);
+ 	if (memory == NULL) {
+ 		say("%s: its memory cannot be mapped\n", rp->name);
+ 		return false;
