@@ -113,6 +113,8 @@ jobs:
           git -C vayu-line sparse-checkout set xnu/lines/ios27
           git -C dxb/xnu apply "$PWD/vayu-line/xnu/lines/ios27/hakios.patch"
           cp -R vayu-line/xnu/lines/ios27/files/. dxb/xnu/
+          cp scion-kernel/drivers/net/hakios.net.c dxb/xnu/bsd/dev/hakios.net.c
+          cp scion-kernel/drivers/wifi/hakios.wlan.cpp dxb/xnu/iokit/Kernel/hakios.wlan.cpp
 
           # Apply repo-local vayu overlay and patches
           if [ -d xnu/vayu/files ]; then

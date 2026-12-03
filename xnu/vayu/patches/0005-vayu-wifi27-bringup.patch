@@ -1,0 +1,394 @@
+diff --git a/bsd/conf/files b/bsd/conf/files
+index 4708e95..3aa24a9 100644
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -147,7 +147,7 @@ bsd/dev/hakios.scion_gov.c	optional scion_exynos
+ bsd/dev/hakios.exynos_pcie.c	optional scion_exynos
+ bsd/dev/hakios.brcmfmac.c	optional scion_exynos
+ bsd/dev/hakios.lx.c	optional scion_exynos
+-bsd/dev/hakios.net.c	optional scion_exynos
++bsd/dev/hakios.net.c	optional scion_generic_arm64
+ bsd/dev/hakios.sta.c	optional scion_exynos
+ bsd/dev/hakios.apple80211.c	optional scion_exynos
+ bsd/dev/starlte_wifi.c	optional scion_exynos
+diff --git a/bsd/dev/vayu_modem.c b/bsd/dev/vayu_modem.c
+index edae6d4..b3fddd2 100644
+--- a/bsd/dev/vayu_modem.c
++++ b/bsd/dev/vayu_modem.c
+@@ -128,6 +128,7 @@
+ #include <sys/vayu_pas.h>
+ #include <sys/vayu_qmux.h>
+ #include <sys/vayu_rmtfs.h>
++#include <sys/vayu_wifi27.h>
+ 
+ extern kern_return_t thread_terminate(thread_t thread);
+ extern void hakios_mpss_init(void);     /* bsd/dev/hakios.mpss.c: the 8796 line's redwood driver (modem=1) */
+@@ -625,7 +626,14 @@ vayu_modem_init(void)
+ 	uint32_t cx = 0, rails = 1, pause = 2200, chan = 0, gsi = 0;
+ 	thread_t thread;
+ 
+-	if (!PE_parse_boot_argn("vayu_modem", &level, sizeof(level)) || level == 0) {
++	if (vayu_wifi27_enabled()) {
++		level = 3;
++		fw_wait_s = 60;
++		keep = 1;
++		ssr = 2;
++	}
++	PE_parse_boot_argn("vayu_modem", &level, sizeof(level));
++	if (level == 0) {
+ 		return;
+ 	}
+ 	PE_parse_boot_argn("vayu_modem_wait", &wait_s, sizeof(wait_s));
+@@ -695,7 +703,10 @@ vayu_modem_init(void)
+ static void
+ vayu_modem27_start(void)
+ {
+-	if (!vayu_arg("vayu_modem27")) {
++	uint32_t m27 = vayu_wifi27_enabled() ? 1 : 0;
++
++	PE_parse_boot_argn("vayu_modem27", &m27, sizeof(m27));
++	if (m27 == 0) {
+ 		printf("VAYU MODEM: no vayu_modem27=1: the modem's base stack is not started\n");
+ 		return;
+ 	}
+diff --git a/bsd/dev/vayu_rmtfs.c b/bsd/dev/vayu_rmtfs.c
+index 732ac34..6bdb10b 100644
+--- a/bsd/dev/vayu_rmtfs.c
++++ b/bsd/dev/vayu_rmtfs.c
+@@ -65,6 +65,7 @@
+ #include <sys/vayu_storage.h>           /* hakios_ufs_part(), hakios_ufs_part_read() */
+ #include <sys/vayu_pas.h>
+ #include <sys/vayu_rmtfs.h>
++#include <sys/vayu_wifi27.h>
+ #include <vm/memory_types.h>
+ #include <vm/vm_kern.h>
+ 
+@@ -467,9 +468,10 @@ rmtfs_buffer_setup(void)
+ void
+ vayu_rmtfs_prepare(void)
+ {
+-	uint32_t level = 0;
++	uint32_t level = vayu_wifi27_enabled() ? 2 : 0;
+ 
+-	if (!PE_parse_boot_argn("vayu_rmtfs", &level, sizeof(level)) || level < 2 || rmtfs_shared_ready) {
++	PE_parse_boot_argn("vayu_rmtfs", &level, sizeof(level));
++	if (level < 2 || rmtfs_shared_ready) {
+ 		return;
+ 	}
+ 	say("vayu-rmtfs: early buffer allocation (vayu_rmtfs=%u)\n", level);
+@@ -904,7 +906,9 @@ vayu_rmtfs_start(struct vayu_qrtr *q)
+ 		say("vayu-rmtfs: already started\n");
+ 		return;
+ 	}
+-	if (!PE_parse_boot_argn("vayu_rmtfs", &rmtfs_level, sizeof(rmtfs_level)) || rmtfs_level == 0) {
++	rmtfs_level = vayu_wifi27_enabled() ? 2 : 0;
++	PE_parse_boot_argn("vayu_rmtfs", &rmtfs_level, sizeof(rmtfs_level));
++	if (rmtfs_level == 0) {
+ 		return;
+ 	}
+ 	if (rmtfs_level > 2) {
+diff --git a/bsd/dev/vayu_ufs.c b/bsd/dev/vayu_ufs.c
+index 43c9642..72fa768 100644
+--- a/bsd/dev/vayu_ufs.c
++++ b/bsd/dev/vayu_ufs.c
+@@ -66,6 +66,9 @@
+ #include <sys/stat.h>
+ #include <sys/systm.h>
+ #include <sys/uio.h>
++#include <sys/proc.h>
++#include <sys/vnode.h>
++#include <sys/vnode_internal.h>
+ #include <sys/vayu_12377_abi.h>
+ #include <sys/vayu_storage.h>
+ #include <sys/vayu_ufs_mailbox.h>
+@@ -585,14 +588,72 @@ static const struct cdevsw ufs_cdevsw = {
+ 
+ /* ---- for the kernel's own users (as the 8796 line's hakios_ufs_*: the modem's rmtfs, firmware) ------------- */
+ 
++#define UFS_FILE_PARTS_MAX	8
++
++static struct {
++	char name[32];
++	uint64_t bytes;
++} ufs_file_parts[UFS_FILE_PARTS_MAX];
++static uint32_t ufs_file_part_count;
++
++static bool
++ufs_valid_part_name(const char *name)
++{
++	if (name == NULL || name[0] == 0 || strlen(name) >= sizeof(ufs_file_parts[0].name)) {
++		return false;
++	}
++	if (strchr(name, '/') != NULL || strstr(name, "..") != NULL) {
++		return false;
++	}
++	return true;
++}
++
+ bool
+ hakios_ufs_part(const char *name, uint32_t *part, uint64_t *bytes)
+ {
+ 	uint32_t index;
+ 
+-	if (!ufs_ready || name == NULL) {
++	if (name == NULL || part == NULL || bytes == NULL) {
+ 		return false;
+ 	}
++	if (!ufs_ready) {
++		char path[96];
++		vfs_context_t ctx = vfs_context_kernel();
++		vnode_t vp = NULLVP;
++		off_t len = 0;
++		int error;
++
++		if (!ufs_valid_part_name(name)) {
++			return false;
++		}
++		for (uint32_t i = 0; i < ufs_file_part_count; i++) {
++			if (strcmp(ufs_file_parts[i].name, name) == 0) {
++				*part = i;
++				*bytes = ufs_file_parts[i].bytes;
++				return true;
++			}
++		}
++		if (ufs_file_part_count >= UFS_FILE_PARTS_MAX) {
++			return false;
++		}
++		snprintf(path, sizeof(path), "/fw/rmtfs/%s.img", name);
++		error = vnode_open(path, FREAD, 0, 0, &vp, ctx);
++		if (error != 0) {
++			return false;
++		}
++		if (vnode_vtype(vp) != VREG || vnode_size(vp, &len, ctx) != 0 || len <= 0) {
++			(void)vnode_close(vp, FREAD, ctx);
++			return false;
++		}
++		(void)vnode_close(vp, FREAD, ctx);
++		index = ufs_file_part_count++;
++		strlcpy(ufs_file_parts[index].name, name, sizeof(ufs_file_parts[index].name));
++		ufs_file_parts[index].bytes = (uint64_t)len;
++		*part = index;
++		*bytes = (uint64_t)len;
++		printf("VAYU: hakios_ufs_part: fallback %s (%llu bytes)\n", path, (unsigned long long)len);
++		return true;
++	}
+ 	index = ufs_entry(name);
+ 	if (index >= ufs_parts || (ufs_table[index].flags & BLOCK_PART_UNIT)) {
+ 		return false;
+@@ -607,7 +668,37 @@ hakios_ufs_part_read(uint32_t part, uint64_t offset, void *dst, uint64_t len)
+ {
+ 	uint64_t bytes;
+ 
+-	if (!ufs_ready || part >= ufs_parts || (ufs_table[part].flags & BLOCK_PART_UNIT)) {
++	if (!ufs_ready) {
++		char path[96];
++		vfs_context_t ctx = vfs_context_kernel();
++		vnode_t vp = NULLVP;
++		int resid = 0;
++		int error;
++
++		if (part >= ufs_file_part_count) {
++			return ENXIO;
++		}
++		bytes = ufs_file_parts[part].bytes;
++		if (offset > bytes || len > bytes - offset || len > 0x7fffffffULL) {
++			return EINVAL;
++		}
++		if (len == 0) {
++			return 0;
++		}
++		snprintf(path, sizeof(path), "/fw/rmtfs/%s.img", ufs_file_parts[part].name);
++		error = vnode_open(path, FREAD, 0, 0, &vp, ctx);
++		if (error != 0) {
++			return error;
++		}
++		error = vn_rdwr(UIO_READ, vp, (caddr_t)dst, (int)len, (off_t)offset, UIO_SYSSPACE, 0,
++		    vfs_context_ucred(ctx), &resid, current_proc());
++		(void)vnode_close(vp, FREAD, ctx);
++		if (error != 0) {
++			return error;
++		}
++		return resid != 0 ? EIO : 0;
++	}
++	if (part >= ufs_parts || (ufs_table[part].flags & BLOCK_PART_UNIT)) {
+ 		return ENXIO;
+ 	}
+ 	bytes = ufs_part_bytes(part);
+diff --git a/bsd/dev/vayu_wifi.c b/bsd/dev/vayu_wifi.c
+index f97142c..4f394a9 100644
+--- a/bsd/dev/vayu_wifi.c
++++ b/bsd/dev/vayu_wifi.c
+@@ -5115,7 +5115,9 @@ vayu_wifi_start(struct vayu_qrtr *q, uint32_t listen_s)
+ 		say("vayu-wifi: already started\n");
+ 		return;
+ 	}
+-	wifi_level = 0;
++	wifi_level = 2;
++	wifi_smmu = 1;
++	wifi_ce = 1;
+ 	wifi_hostcap = 1;
+ 	wifi_cap = 1;
+ 	wifi_bdf = 1;
+diff --git a/bsd/dev/vayu_wifi27_deps.c b/bsd/dev/vayu_wifi27_deps.c
+index a3a6c10..ab3ed56 100644
+--- a/bsd/dev/vayu_wifi27_deps.c
++++ b/bsd/dev/vayu_wifi27_deps.c
+@@ -41,6 +41,8 @@
+ #include <sys/types.h>
+ #include <sys/uio.h>
+ #include <sys/vayu_12377_abi.h>
++#include <sys/vayu_modem.h>
++#include <sys/vayu_wifi.h>
+ #include <sys/vayu_wifi27.h>
+ #include <sys/vnode.h>
+ #include <sys/vnode_internal.h>
+@@ -254,17 +256,22 @@ hakios_net_init(void)
+ {
+ }
+ 
++__attribute__((weak)) void
++hakios_virtio_net_init(void)
++{
++}
++
+ /* ---- hakios_image_file(): a file of the radio's, from the root filesystem, kept once read ---- */
+ 
+-#define WIFI27_DIR_DEFAULT      "/private/var/hakios/wifi/"
+-#define WIFI27_FILE_LARGEST     (4u << 20)
+-#define WIFI27_FILES_KEPT       16
++#define WIFI27_DIR_DEFAULT      "/fw/"
++#define WIFI27_FILE_LARGEST     (8u << 20)
++#define WIFI27_FILES_KEPT       64
+ 
+ static LCK_GRP_DECLARE(wifi27_group, "vayu-wifi27");
+ static LCK_MTX_DECLARE(wifi27_files_lock, &wifi27_group);
+ 
+ static struct {
+-	char name[64];
++	char name[128];
+ 	const uint8_t *data;
+ 	uint64_t size;
+ } wifi27_kept[WIFI27_FILES_KEPT];
+@@ -330,7 +337,7 @@ wifi27_root_there(void)
+ __attribute__((weak)) const uint8_t *
+ hakios_image_file(__unused const char *dir, const char *name, uint64_t *size, int *disk_out)
+ {
+-	char base[96] = WIFI27_DIR_DEFAULT, path[192];
++	char base[96] = WIFI27_DIR_DEFAULT, path[256];
+ 	uint8_t *data = NULL;
+ 	uint64_t length = 0;
+ 	int error;
+@@ -342,8 +349,8 @@ hakios_image_file(__unused const char *dir, const char *name, uint64_t *size, in
+ 		*size = 0;
+ 	}
+ 	/* only with the port on: without vayu_wifi27=1 nobody waits for a root filesystem or reads a file here */
+-	if (!vayu_wifi27_enabled() || name == NULL || name[0] == 0 || strchr(name, '/') != NULL ||
+-	    strlen(name) >= sizeof(wifi27_kept[0].name)) {
++	if (!vayu_wifi27_enabled() || name == NULL || name[0] == 0 || name[0] == '/' ||
++	    strstr(name, "..") != NULL || strlen(name) >= sizeof(wifi27_kept[0].name)) {
+ 		return NULL;
+ 	}
+ 	lck_mtx_lock(&wifi27_files_lock);
+@@ -397,6 +404,21 @@ hakios_image_file(__unused const char *dir, const char *name, uint64_t *size, in
+  * of the driver files themselves -- they keep their own boot arguments and are reachable from the tree that has the
+  * modem side.
+  */
++static void
++wifi27_modem_stop(bool leave_running)
++{
++	if (!leave_running) {
++		vayu_wifi_stop();
++	}
++}
++
++static const struct vayu_modem27_client wifi27_modem_client = {
++	.name = "wifi",
++	.pre_modem = vayu_wifi_pre_modem,
++	.start = vayu_wifi_start,
++	.stop = wifi27_modem_stop,
++};
++
+ void
+ vayu_wifi27_start(void)
+ {
+@@ -411,7 +433,9 @@ vayu_wifi27_start(void)
+ 		    wifi27_tag, wifi27_tag);
+ 		return;
+ 	}
+-	/* (the modem port's call: vayu_wifi_start(its router, listen_s) -- sys/vayu_wifi.h of the 8796 line) */
++	hakios_net_init();
++	vayu_modem27_register(&wifi27_modem_client);
++	printf("%s: registered modem client \"wifi\" (en0 + Apple80211 ready)\n", wifi27_tag);
+ }
+ 
+ VAYU_HOOK(VAYU_PHASE_AFTER_DEVFS, wifi27, vayu_wifi27_start);
+diff --git a/bsd/dev/vayu_wifi_net.c b/bsd/dev/vayu_wifi_net.c
+index 0f824d2..71540e1 100644
+--- a/bsd/dev/vayu_wifi_net.c
++++ b/bsd/dev/vayu_wifi_net.c
+@@ -822,14 +822,15 @@ vayu_net_reset(int (*log)(const char *format, ...) __printflike(1, 2))
+ 
+ 	memset(&net, 0, sizeof(net));
+ 	net.log = log != NULL ? log : printf;
++	v = vayu_wifi27_enabled() ? 2 : 0;
+ 	PE_parse_boot_argn("vayu_wifi_dhcp", &v, sizeof(v));
+ 	net.dhcp_mode = v <= 2 ? v : 2;         /* (an unknown value behaves as the fallback) */
+ 	net.dhcp_on = net.dhcp_mode != 0;
+-	v = 0;
++	v = vayu_wifi27_enabled() ? 1 : 0;
+ 	PE_parse_boot_argn("vayu_wifi_keep", &v, sizeof(v));
+ 	net.keep = v != 0;
+-	/* vayu_wifi_keep_secs: how long the keep stays joined; absent = the old hard 180 s */
+-	net.keep_secs = KEEP_SECS_DEFAULT;
++	/* vayu_wifi_keep_secs: how long the keep stays joined; absent = the old hard 180 s (0 on vayu_wifi27) */
++	net.keep_secs = (net.keep && vayu_wifi27_enabled()) ? 0 : KEEP_SECS_DEFAULT;
+ 	v = 0;
+ 	if (PE_parse_boot_argn("vayu_wifi_keep_secs", &v, sizeof(v))) {
+ 		net.keep_secs = v;
+@@ -837,6 +838,7 @@ vayu_net_reset(int (*log)(const char *format, ...) __printflike(1, 2))
+ 	if (net.keep) {
+ 		net.log("vayu-wifi: keep: %u s (0 = until the run ends)\n", net.keep_secs);
+ 	}
++	wifi_a80211 = vayu_wifi27_enabled() ? 1 : 0;
+ 	PE_parse_boot_argn("vayu_wifi_a80211", &wifi_a80211, sizeof(wifi_a80211));
+ 	if (wifi_a80211 != 0) {
+ 		net.log("vayu-wifi: W25r a80211=%u: %s\n", wifi_a80211, wifi_a80211 == 2 ?
+diff --git a/bsd/dev/vayu_wifi_scan.c b/bsd/dev/vayu_wifi_scan.c
+index 96b9021..3f70ab1 100644
+--- a/bsd/dev/vayu_wifi_scan.c
++++ b/bsd/dev/vayu_wifi_scan.c
+@@ -304,7 +304,7 @@ zero(void *b, uint32_t n)
+ void
+ vayu_scan_reset(int (*log)(const char *format, ...))
+ {
+-	uint32_t mode = 0;
++	uint32_t mode = vayu_wifi27_enabled() ? 1 : 0;
+ 
+ 	zero(&sc, (uint32_t)sizeof(sc));
+ 	slog = log;
+diff --git a/bsd/dev/vayu_wifi_sta.c b/bsd/dev/vayu_wifi_sta.c
+index f45679d..73487ed 100644
+--- a/bsd/dev/vayu_wifi_sta.c
++++ b/bsd/dev/vayu_wifi_sta.c
+@@ -308,7 +308,7 @@ parse_tail(const char *text, uint8_t out[2])
+ void
+ vayu_sta_reset(int (*log)(const char *format, ...))
+ {
+-	uint32_t mode = 0;
++	uint32_t mode = vayu_wifi27_enabled() ? 1 : 0;
+ 	char ssid[sizeof(target_ssid) + 1];
+ 	char tail[8];
+ 
+diff --git a/iokit/conf/files b/iokit/conf/files
+index 0bb870a..e0b8a89 100644
+--- a/iokit/conf/files
++++ b/iokit/conf/files
+@@ -81,7 +81,7 @@ iokit/Kernel/IOGuardPageMemoryDescriptor.cpp		optional iokitcpp
+ 
+ iokit/Kernel/IOPlatformExpert.cpp			optional iokitcpp
+ # the S9's Wi-Fi node (copied in from scion-kernel by profiles/ios-27.copy): every generic board but VAYU
+-iokit/Kernel/hakios.wlan.cpp				optional iokitcpp scion_exynos
++iokit/Kernel/hakios.wlan.cpp				optional iokitcpp scion_generic_arm64
+ iokit/Kernel/starlte_wifi_dt.cpp			optional iokitcpp
+ # VAYU's "marconi-bt"/"bluetooth" property carrier (vayu_bt_dt_publish(), bsd/dev/vayu_bt.c's vayu_bt_dt=1)
+ iokit/Kernel/vayu.bt.dt.cpp			optional iokitcpp scion_vayu
