@@ -101,7 +101,7 @@ index 43c9642..72fa768 100644
  #include <sys/vayu_12377_abi.h>
  #include <sys/vayu_storage.h>
  #include <sys/vayu_ufs_mailbox.h>
-@@ -585,14 +588,76 @@ static const struct cdevsw ufs_cdevsw = {
+@@ -585,14 +588,74 @@ static const struct cdevsw ufs_cdevsw = {
  
  /* ---- for the kernel's own users (as the 8796 line's hakios_ufs_*: the modem's rmtfs, firmware) ------------- */
  
