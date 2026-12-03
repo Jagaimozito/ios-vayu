@@ -217,9 +217,18 @@ index 43c9642..72fa768 100644
  	}
  	bytes = ufs_part_bytes(part);
 diff --git a/bsd/dev/vayu_wifi.c b/bsd/dev/vayu_wifi.c
-index f97142c..4f394a9 100644
+index f97142c..9ecabdb 100644
 --- a/bsd/dev/vayu_wifi.c
 +++ b/bsd/dev/vayu_wifi.c
+@@ -3993,7 +3993,7 @@ vayu_wifi_power_on(void)
+ void
+ vayu_wifi_pre_modem(void)
+ {
+-	uint32_t qdss = 0;
++	uint32_t qdss = vayu_wifi27_enabled() ? 1 : 0;
+ 
+ 	wifi_pre_modem_seen = true;
+ 	PE_parse_boot_argn("vayu_wifi_qdss", &qdss, sizeof(qdss));
 @@ -5115,7 +5115,9 @@ vayu_wifi_start(struct vayu_qrtr *q, uint32_t listen_s)
  		say("vayu-wifi: already started\n");
  		return;
@@ -335,8 +344,28 @@ index a3a6c10..ab3ed56 100644
  }
  
  VAYU_HOOK(VAYU_PHASE_AFTER_DEVFS, wifi27, vayu_wifi27_start);
+diff --git a/bsd/dev/vayu_wifi_ce.c b/bsd/dev/vayu_wifi_ce.c
+index df34d29..bbfb5e7 100644
+--- a/bsd/dev/vayu_wifi_ce.c
++++ b/bsd/dev/vayu_wifi_ce.c
+@@ -1115,13 +1115,13 @@ vayu_wifi_ce_stage(bool qmi_ok, vayu_ce_abort_fn abort)
+ 		}
+ 	}
+ 	{
+-		uint32_t connect = 0;
++		uint32_t connect = vayu_wifi27_enabled() ? 1 : 0;
+ 
+ 		PE_parse_boot_argn("vayu_wifi_htc_connect", &connect, sizeof(connect));
+ 		vayu_htcc_mode = connect <= 2 ? connect : 0;
+ 		vayu_htc_relaxed = vayu_htcc_mode != 0;
+ 		{
+-			uint32_t wmi_arg = 0;
++			uint32_t wmi_arg = vayu_wifi27_enabled() ? 2 : 0;
+ 
+ 			PE_parse_boot_argn("vayu_wifi_wmi", &wmi_arg, sizeof(wmi_arg));
+ 			vayu_wmi_mode = (vayu_htcc_mode != 0 && (wmi_arg <= 6 || wmi_arg == 8)) ? wmi_arg : 0;
 diff --git a/bsd/dev/vayu_wifi_net.c b/bsd/dev/vayu_wifi_net.c
-index 0f824d2..71540e1 100644
+index 0f824d2..b141459 100644
 --- a/bsd/dev/vayu_wifi_net.c
 +++ b/bsd/dev/vayu_wifi_net.c
 @@ -822,14 +822,15 @@ vayu_net_reset(int (*log)(const char *format, ...) __printflike(1, 2))
@@ -358,14 +387,6 @@ index 0f824d2..71540e1 100644
  	v = 0;
  	if (PE_parse_boot_argn("vayu_wifi_keep_secs", &v, sizeof(v))) {
  		net.keep_secs = v;
-@@ -837,6 +838,7 @@ vayu_net_reset(int (*log)(const char *format, ...) __printflike(1, 2))
- 	if (net.keep) {
- 		net.log("vayu-wifi: keep: %u s (0 = until the run ends)\n", net.keep_secs);
- 	}
-+	wifi_a80211 = vayu_wifi27_enabled() ? 1 : 0;
- 	PE_parse_boot_argn("vayu_wifi_a80211", &wifi_a80211, sizeof(wifi_a80211));
- 	if (wifi_a80211 != 0) {
- 		net.log("vayu-wifi: W25r a80211=%u: %s\n", wifi_a80211, wifi_a80211 == 2 ?
 diff --git a/bsd/dev/vayu_wifi_scan.c b/bsd/dev/vayu_wifi_scan.c
 index 96b9021..3f70ab1 100644
 --- a/bsd/dev/vayu_wifi_scan.c
