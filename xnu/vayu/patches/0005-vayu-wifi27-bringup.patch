@@ -345,7 +345,7 @@ index a3a6c10..ab3ed56 100644
  
  VAYU_HOOK(VAYU_PHASE_AFTER_DEVFS, wifi27, vayu_wifi27_start);
 diff --git a/bsd/dev/vayu_wifi_ce.c b/bsd/dev/vayu_wifi_ce.c
-index df34d29..bbfb5e7 100644
+index df34d29..4fe1c01 100644
 --- a/bsd/dev/vayu_wifi_ce.c
 +++ b/bsd/dev/vayu_wifi_ce.c
 @@ -1115,13 +1115,13 @@ vayu_wifi_ce_stage(bool qmi_ok, vayu_ce_abort_fn abort)
@@ -364,6 +364,22 @@ index df34d29..bbfb5e7 100644
  
  			PE_parse_boot_argn("vayu_wifi_wmi", &wmi_arg, sizeof(wmi_arg));
  			vayu_wmi_mode = (vayu_htcc_mode != 0 && (wmi_arg <= 6 || wmi_arg == 8)) ? wmi_arg : 0;
+@@ -1249,13 +1249,13 @@ vayu_wifi_ce_stage(bool qmi_ok, vayu_ce_abort_fn abort)
+ 		return ce.result;
+ 	}
+ 	{
+-		uint32_t addrmask = 0;
++		uint32_t addrmask = vayu_wifi27_enabled() ? 1 : 0;
+ 
+ 		PE_parse_boot_argn("vayu_wifi_ce_addrmask", &addrmask, sizeof(addrmask));
+ 		vayu_ce_rx_addr_mask = addrmask != 0;
+ 	}
+ 	{
+-		uint32_t lenient = 0;
++		uint32_t lenient = vayu_wifi27_enabled() ? 1 : 0;
+ 
+ 		PE_parse_boot_argn("vayu_wifi_htc_lenient", &lenient, sizeof(lenient));
+ 		vayu_htc_lenient = lenient != 0;
 diff --git a/bsd/dev/vayu_wifi_net.c b/bsd/dev/vayu_wifi_net.c
 index 0f824d2..b141459 100644
 --- a/bsd/dev/vayu_wifi_net.c

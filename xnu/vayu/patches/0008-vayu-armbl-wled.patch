@@ -1,0 +1,126 @@
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index 4c171a7..7f567b9 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -3913,6 +3913,56 @@ public:
+ OSDefineMetaClassAndStructors(AppleARMBacklight, IOService);
+ 
+ static uint32_t sweet_fb_vayu_bl_said;
++static uint32_t sweet_fb_vayu_bl_zero_said;
++static uint32_t sweet_fb_vayu_bl_applied_said;
++static uint32_t sweet_fb_vayu_bl_last_permille;
++
++static uint32_t
++sweet_fb_vayu_nits_to_permille(uint32_t nits_fixed)
++{
++	uint32_t nits_max = 500;
++	uint32_t p;
++
++	if (nits_fixed == 0) {
++		return 0;
++	}
++	PE_parse_boot_argn("vayu_bright_nits", &nits_max, sizeof(nits_max));
++	if (nits_max == 0 || nits_max > 2000) {
++		nits_max = 500;
++	}
++	p = (uint32_t)(((uint64_t)nits_fixed * 1000ULL + ((uint64_t)nits_max << 15)) / ((uint64_t)nits_max << 16));
++	if (p < 10) {
++		p = 10;
++	} else if (p > 1000) {
++		p = 1000;
++	}
++	return p;
++}
++
++static void
++sweet_fb_vayu_armbl_apply(uint32_t permille, const char *src)
++{
++	bool (*level)(uint32_t);
++
++	if (permille == 0) {
++		return;
++	}
++	if (permille < 10) {
++		permille = 10;
++	} else if (permille > 1000) {
++		permille = 1000;
++	}
++	if (permille == sweet_fb_vayu_bl_last_permille) {
++		return;
++	}
++	level = __atomic_load_n(&hakios_display_brightness, __ATOMIC_ACQUIRE);
++	if (level != NULL && level(permille)) {
++		sweet_fb_vayu_bl_last_permille = permille;
++		if (sweet_fb_vayu_bl_applied_said++ < 32) {
++			IOLog("VAYU FB: AppleARMBacklight: %s -> %u permille\n", src, permille);
++		}
++	}
++}
+ 
+ IOReturn
+ AppleARMBacklight::setProperties(OSObject *properties)
+@@ -3931,11 +3981,49 @@ AppleARMBacklight::setProperties(OSObject *properties)
+ 	while (OSObject *next = keys->getNextObject()) {
+ 		const OSSymbol *key = OSDynamicCast(OSSymbol, next);
+ 		OSObject *value = key != NULL ? dict->getObject(key) : NULL;
++		uint32_t log_permille = 0;
++		const char *log_src = NULL;
+ 
+ 		if (value == NULL) {
+ 			continue;
+ 		}
+-		if (sweet_fb_vayu_bl_said < 64) {
++		if (key->isEqualTo("backlight-control") || key->isEqualTo("IODisplayParameters") ||
++		    key->isEqualTo("backlight-marketing-table") || key->isEqualTo("backlight-calibration-parameters")) {
++			continue;       /* (what CoreBrightness reads of the service stays as published) */
++		}
++		setProperty(key, value);
++		if (key->isEqualTo("DisplayBrightness")) {
++			OSDictionary *bd = OSDynamicCast(OSDictionary, value);
++
++			if (bd != NULL) {
++				OSNumber *nits_num = OSDynamicCast(OSNumber, bd->getObject("Nits"));
++				OSNumber *br_num = OSDynamicCast(OSNumber, bd->getObject("Brightness"));
++
++				if (nits_num == NULL || nits_num->unsigned32BitValue() == 0) {
++					nits_num = OSDynamicCast(OSNumber, bd->getObject("NitsPhysical"));
++				}
++				if (nits_num != NULL && nits_num->unsigned32BitValue() > 0) {
++					log_permille = sweet_fb_vayu_nits_to_permille(nits_num->unsigned32BitValue());
++				} else if (br_num != NULL && br_num->unsigned32BitValue() > 0) {
++					uint32_t bv = br_num->unsigned32BitValue();
++
++					log_permille = (uint32_t)(((uint64_t)bv * 1000ULL + 32768ULL) >> 16);
++					if (log_permille < 10) {
++						log_permille = 10;
++					}
++				}
++				log_src = "DisplayBrightness";
++			}
++		} else if (key->isEqualTo("brightness-nits") || key->isEqualTo("DisplayBrightnessNitsNVRAM")) {
++			OSNumber *nits_num = OSDynamicCast(OSNumber, value);
++
++			if (nits_num != NULL && nits_num->unsigned32BitValue() > 0) {
++				log_permille = sweet_fb_vayu_nits_to_permille(nits_num->unsigned32BitValue());
++				log_src = key->getCStringNoCopy();
++			}
++		}
++		if (sweet_fb_vayu_bl_said < 64 &&
++		    (!key->isEqualTo("DisplayBrightness") || log_permille > 0 || sweet_fb_vayu_bl_zero_said++ < 4)) {
+ 			OSSerialize *s = OSSerialize::withCapacity(256);
+ 
+ 			sweet_fb_vayu_bl_said++;
+@@ -3943,11 +4031,9 @@ AppleARMBacklight::setProperties(OSObject *properties)
+ 			    s != NULL && value->serialize(s) ? s->text() : value->getMetaClass()->getClassName());
+ 			OSSafeReleaseNULL(s);
+ 		}
+-		if (key->isEqualTo("backlight-control") || key->isEqualTo("IODisplayParameters") ||
+-		    key->isEqualTo("backlight-marketing-table") || key->isEqualTo("backlight-calibration-parameters")) {
+-			continue;       /* (what CoreBrightness reads of the service stays as published) */
++		if (log_permille > 0 && log_src != NULL) {
++			sweet_fb_vayu_armbl_apply(log_permille, log_src);
+ 		}
+-		setProperty(key, value);
+ 	}
+ 	keys->release();
+ 	return kIOReturnSuccess;
