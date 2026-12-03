@@ -1,0 +1,105 @@
+diff --git a/bsd/dev/hakios.apple80211.c b/bsd/dev/hakios.apple80211.c
+index 9751847..20503ad 100644
+--- a/bsd/dev/hakios.apple80211.c
++++ b/bsd/dev/hakios.apple80211.c
+@@ -590,9 +590,20 @@ set_scan(const struct apple80211req *request, char *said, size_t said_size)
+ 	unsigned unknown = 0;
+ 	int error;
+ 
+-	if (request->req_len != sizeof(*asked)) {
++	/*
++	 * iOS 27.2 IO80211 sends a 5528-byte SCAN_REQ: same layout as iOS 16.5 through names,
++	 * plus 72 trailing bytes. Only the iOS 16.5 prefix is read.
++	 */
++	if (request->req_len != sizeof(*asked) && request->req_len != 5528) {
+ 		return EINVAL;
+ 	}
++	if (request->req_len == 5528) {
++		static bool ios27_scan_said;
++		if (!ios27_scan_said) {
++			ios27_scan_said = true;
++			printf("apple80211: iOS 27 scan/assoc ABI active (5528/656/540)\n");
++		}
++	}
+ 	if (!hakios_sta_present()) {
+ 		return EBUSY;                   /* (the radio is still being brought up: the framework tries again) */
+ 	}
+@@ -651,8 +662,31 @@ set_join(const struct apple80211req *request, char *said, size_t said_size)
+ 	}
+ 	asked = kalloc_data(sizeof(*asked), Z_WAITOK | Z_ZERO);
+ 	what = kalloc_data(sizeof(*what), Z_WAITOK | Z_ZERO);
+-	if (asked == NULL || what == NULL || (error = copyin(request->req_data, asked, offsetof(struct apple80211_assoc, rest))) != 0) {
+-		error = asked == NULL || what == NULL ? ENOMEM : error;
++	if (asked == NULL || what == NULL) {
++		error = ENOMEM;
++		goto out;
++	}
++	if (request->req_len == 656) {
++		/*
++		 * iOS 27.2 IO80211 ASSOCIATE is 656 bytes: auth_lower/auth_upper are u32 at +8/+0xc
++		 * (vs u16 at +6/+8 on iOS 16.5), shifting ssid_length..key by +4 bytes (+0x10..+0x4c).
++		 */
++		uint8_t raw[0x4c + 64];
++		uint32_t a_lo, a_up;
++
++		if ((error = copyin(request->req_data, raw, sizeof(raw))) != 0) {
++			goto out;
++		}
++		memcpy(&asked->version, raw, 4);
++		memcpy(&asked->mode, raw + 4, 2);
++		memcpy(&a_lo, raw + 8, 4);
++		memcpy(&a_up, raw + 0xc, 4);
++		asked->auth_lower = (uint16_t)a_lo;
++		asked->auth_upper = (uint16_t)a_up;
++		memcpy((uint8_t *)asked + offsetof(struct apple80211_assoc, ssid_length), raw + 0x10,
++		    offsetof(struct apple80211_assoc, rest) - offsetof(struct apple80211_assoc, ssid_length));
++		memset_s(raw, sizeof(raw), 0, sizeof(raw));
++	} else if ((error = copyin(request->req_data, asked, offsetof(struct apple80211_assoc, rest))) != 0) {
+ 		goto out;
+ 	}
+ 	/* (lengths and kinds only: the name, the access point and the key stay out of the log) */
+@@ -789,12 +823,15 @@ hakios_apple80211_event(enum hakios_sta_event event, int status)
+ 		lck_mtx_unlock(&apple80211_lock);
+ 		post(EVENT_SCAN_DONE, NULL, 0);
+ 		break;
+-	case HAKIOS_STA_JOIN_DONE:
++	case HAKIOS_STA_JOIN_DONE: {
++		static const uint8_t assoc_record[540];
++
+ 		lck_mtx_lock(&apple80211_lock);
+ 		join_result = status == 0 ? 1 : status == EAUTH ? 21 : status == ETIMEDOUT ? 9 : 2;
+ 		lck_mtx_unlock(&apple80211_lock);
+-		post(EVENT_ASSOC_DONE, NULL, 0);
++		post(EVENT_ASSOC_DONE, assoc_record, sizeof(assoc_record));
+ 		break;
++	}
+ 	case HAKIOS_STA_LINK: {
+ 		struct apple80211_link_changed link = { .down = status != 1, .involuntary = status != 1 && status != 0,
+ 			                                .reason = status != 1 && status != 0 ? 4 : 0 };      /* (4: gone, not asked) */
+diff --git a/bsd/kern/kern_event.c b/bsd/kern/kern_event.c
+index a7b2742..50ede0d 100644
+--- a/bsd/kern/kern_event.c
++++ b/bsd/kern/kern_event.c
+@@ -8922,12 +8922,22 @@ kev_post_msg_internal(struct kev_msg *event_msg, int wait)
+ 		total_size += event_msg->dv[i].data_length;
+ 	}
+ 
++#if defined(ARM64_BOARD_CONFIG_VAYU) || defined(ARM64_BOARD_CONFIG_SWEET)
++	/* iOS 27 IO80211 APPLE80211_M_ASSOC_DONE carries a 540-byte payload; use an mbuf cluster above MLEN. */
++	if (total_size > MCLBYTES) {
++		os_atomic_inc(&kevtstat.kes_toobig, relaxed);
++		return EMSGSIZE;
++	}
++
++	m = total_size > MLEN ? m_getcl(wait, MT_DATA, 0) : m_get(wait, MT_DATA);
++#else
+ 	if (total_size > MLEN) {
+ 		os_atomic_inc(&kevtstat.kes_toobig, relaxed);
+ 		return EMSGSIZE;
+ 	}
+ 
+ 	m = m_get(wait, MT_DATA);
++#endif
+ 	if (m == 0) {
+ 		os_atomic_inc(&kevtstat.kes_nomem, relaxed);
+ 		return ENOMEM;
