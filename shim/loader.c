@@ -200,11 +200,22 @@ static void vayu_nvt_qup_setup(const char *cmdline)
 #define BT_GCC_VOTE		0x00152014UL
 #define BT_GCC_S3_HALT		0x0011E4D4UL
 #define BT_GCC_S3_CMD		0x0011E4D8UL
+#define BT_GCC_S3_CFG		0x0011E4DCUL
+#define BT_GCC_S3_M		0x0011E4E0UL
+#define BT_GCC_S3_N		0x0011E4E4UL
+#define BT_GCC_S3_D		0x0011E4E8UL
 
 static void vayu_bt_qup_setup(const char *cmdline)
 {
 	uint32_t vote, halt;
 	unsigned i;
+
+	/* Audio QUAT_MI2S pins (GPIO 137-140 in TLMM_SOUTH, func 1 = qua_mi2s) */
+	if (nvt_has_word(cmdline, "vayu_audio27=1")) {
+		for (i = 137; i <= 140; i++)
+			nvt_pin_set(NVT_TLMM_SOUTH, i, 1, 0, 8, 0, 0);
+		con_str("AUD", "qua_mi2s gpio137-140 muxed");
+	}
 
 	if (!nvt_has_word(cmdline, "vayu_bt27=1"))
 		return;
@@ -214,21 +225,28 @@ static void vayu_bt_qup_setup(const char *cmdline)
 	nvt_pin_set(BT_TLMM_EAST, 45, 1, 0, 2, 0, 0);
 	nvt_pin_set(BT_TLMM_EAST, 46, 1, 3, 2, 0, 0);
 
+	/* Program SE3 RCG to 7,372,800 Hz (GPLL0_EVEN 300 MHz, dual-edge M=384, N=15625) so both 2400 & 115200 baud work */
+	nvt_wr(BT_GCC_S3_M, 384U);
+	nvt_wr(BT_GCC_S3_N, (~(15625U - 384U)) & 0xFFFFU);
+	nvt_wr(BT_GCC_S3_D, (~15625U) & 0xFFFFU);
+	nvt_wr(BT_GCC_S3_CFG, (6U << 8) | (2U << 12));
+	nvt_wr(BT_GCC_S3_CMD, nvt_rd(BT_GCC_S3_CMD) | 1U);
+	for (i = 0; i < 50; i++) {
+		if (!(nvt_rd(BT_GCC_S3_CMD) & 1U))
+			break;
+		nvt_udelay(20);
+	}
+
 	/* Enable QUP wrapper 2 s_ahb (bit 1), m_ahb (bit 2), and SE3 (bit 7) */
 	vote = nvt_rd(BT_GCC_VOTE);
 	nvt_wr(BT_GCC_VOTE, vote | (1U << 1) | (1U << 2) | (1U << 7));
-	nvt_udelay(200);
-	halt = nvt_rd(BT_GCC_S3_HALT);
-	if (halt & (1U << 31)) {
-		nvt_wr(BT_GCC_S3_CMD, nvt_rd(BT_GCC_S3_CMD) | 1U);
-		for (i = 0; i < 50; i++) {
-			nvt_udelay(100);
-			halt = nvt_rd(BT_GCC_S3_HALT);
-			if (!(halt & (1U << 31)))
-				break;
-		}
+	for (i = 0; i < 50; i++) {
+		nvt_udelay(100);
+		halt = nvt_rd(BT_GCC_S3_HALT);
+		if (!(halt & (1U << 31)))
+			break;
 	}
-	con_str("BT", (halt & (1U << 31)) ? "qup13 muxed (se3 clk still off)" : "qup13 muxed + se3 clk ON");
+	con_str("BT", (halt & (1U << 31)) ? "qup13 muxed (se3 clk still off)" : "qup13 + 7.37MHz se3 clk ON");
 }
 #endif
 
