@@ -27,6 +27,15 @@ diff --git a/iokit/KernelConfigTables.cpp b/iokit/KernelConfigTables.cpp
 diff --git a/bsd/dev/vayu_audio.c b/bsd/dev/vayu_audio.c
 --- a/bsd/dev/vayu_audio.c
 +++ b/bsd/dev/vayu_audio.c
+@@ -4690,7 +4690,7 @@
+ 		if (ok) {
+ 			pin_activity();
+ 			if (sound == 5) {
+-				uint32_t gain = speaker_gain, amp = 0, release = 11, guard_gain, quiet_ms = 3000, fade = 1;
++				uint32_t gain = speaker_gain, amp = sound_keep ? 1 : 0, release = 11, guard_gain, quiet_ms = 3000, fade = 1;
+ 
+ 				PE_parse_boot_argn("vayu_sound_gain", &gain, sizeof(gain));
+ 				speaker_gain = gain > HAKIOS_GUARD_MAX_GAIN ? HAKIOS_GUARD_MAX_GAIN : gain;
 @@ -5978,7 +5978,7 @@
  static void
  audio_thread(void *arg __unused, wait_result_t wr __unused)
@@ -55,9 +64,29 @@ diff --git a/bsd/dev/vayu_audio.c b/bsd/dev/vayu_audio.c
 +		level = 4;
 +		xnu_tlmm = 1;
 +		sound_keep = 1;
-+		say("vayu-audio: vayu_audio27=1 default: level=4 sound=5 sound_keep=1 audio_keep=1 xnu_tlmm=1\n");
++		say("vayu-audio: vayu_audio27=1 default: level=4 sound=5 amp=1 sound_keep=1 audio_keep=1 xnu_tlmm=1\n");
 +	}
 +	if (level == 0) {
  		if (mic_ios) {
  			say("vayu-audio: mic: vayu_mic=1 needs vayu_audio>=3 (the DSP) and vayu_jack>=2 (the codec): not done\n");
  		}
+diff --git a/bsd/dev/vayu_bt.c b/bsd/dev/vayu_bt.c
+--- a/bsd/dev/vayu_bt.c
++++ b/bsd/dev/vayu_bt.c
+@@ -5904,7 +5904,15 @@
+ 	if (PE_parse_boot_argn("vayu_bt_skywalk_selftest", &value, sizeof(value)) && value != 0) {
+ 		bt_skywalk_selftest_start();
+ 	}
+-	if (!PE_parse_boot_argn("vayu_bt", &level, sizeof(level)) || level == 0) {
++	if (!PE_parse_boot_argn("vayu_bt", &level, sizeof(level))) {
++		/* vayu_bt27=1 without explicit vayu_bt= defaults to full WCN3998 bring-up + iOS VSC/LE shim. */
++		level = 9;
++		g_lelegacy_enabled = true;
++		g_randaddr_mode = 1;
++		g_vsc_mode = 1;
++		printf("vayu-bt: vayu_bt27=1 default: level=9 lelegacy=1 randaddr=1 vsc=1\n");
++	}
++	if (level == 0) {
+ 		return;
+ 	}
+ 	if (level > 9) {
