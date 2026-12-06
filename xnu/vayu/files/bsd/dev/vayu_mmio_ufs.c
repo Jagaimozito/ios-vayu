@@ -619,3 +619,12 @@ vayu_mmio_ufs_rootdev(dev_t *dev)
 	*dev = su.bdev;
 	return 0;
 }
+
+/* Size of the root partition in bytes (0 before init), for the "disk0" nub in IOKitBSDInit.cpp. */
+uint64_t vayu_mmio_ufs_size_bytes(void);
+
+uint64_t
+vayu_mmio_ufs_size_bytes(void)
+{
+	return su.ready ? su.nblocks * UFS_BLOCK : 0;
+}

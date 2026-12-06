@@ -429,6 +429,10 @@ def build(seed=None, qemu=False, highmem=False):
         ('target-type', cstr(IDENT[2])),
         ('target-sub-type', cstr(IDENT[0])),
         ('manufacturer', cstr('Apple Inc.')),
+        ('serial-number', cstr('VAYU2721IOS0')),
+        ('model-number', cstr('M2102J20SG')),
+        ('region-info', cstr('BR/A')),
+        ('regulatory-model-number', cstr('M2102J20SG')),
         ('#address-cells', u32(2)),
         ('#size-cells', u32(2)),
     ], [chosen, defaults, cpus, arm_io, fbcon, buttons, pram] + (guac_gpu_node(ph) + guac_haptic_node(ph) if GUACAMOLE and not qemu else []) + product + ([] if qemu else [ufs]))
