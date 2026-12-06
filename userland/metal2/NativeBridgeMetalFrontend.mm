@@ -2818,6 +2818,32 @@ static bool neverWritable(const void *pointer,size_t length) {
  return [(id<MTLDevice>)self newLibraryWithURL:url error:error];
 }
 - (id<MTLLibrary>)newDefaultLibrary {return [(id<MTLDevice>)self newDefaultLibraryWithBundle:[NSBundle mainBundle] error:nil];}
+- (id<MTLLibrary>)newLibraryWithSource:(NSString *)source options:(MTLCompileOptions *)options error:(NSError **)error {
+ (void)source;(void)options;
+ static std::atomic<bool> logged{false};
+ if(!logged.exchange(true))NBLOG(@"native-metal: newLibraryWithSource refused (runtime MSL compiler unavailable)");
+ if(error)*error=nbError(@"runtime MSL source compilation is not supported");
+ return nil;
+}
+- (void)newLibraryWithSource:(NSString *)source options:(MTLCompileOptions *)options completionHandler:(MTLNewLibraryCompletionHandler)completionHandler {
+ (void)source;(void)options;
+ static std::atomic<bool> logged{false};
+ if(!logged.exchange(true))NBLOG(@"native-metal: newLibraryWithSource async refused (runtime MSL compiler unavailable)");
+ if(completionHandler)dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT,0),^{completionHandler(nil,nbError(@"runtime MSL source compilation is not supported"));});
+}
+- (id<MTLLibrary>)newLibraryWithStitchedDescriptor:(id)descriptor error:(NSError **)error {
+ (void)descriptor;
+ static std::atomic<bool> logged{false};
+ if(!logged.exchange(true))NBLOG(@"native-metal: newLibraryWithStitchedDescriptor refused (runtime MSL compiler unavailable)");
+ if(error)*error=nbError(@"runtime stitched library compilation is not supported");
+ return nil;
+}
+- (void)newLibraryWithStitchedDescriptor:(id)descriptor completionHandler:(MTLNewLibraryCompletionHandler)completionHandler {
+ (void)descriptor;
+ static std::atomic<bool> logged{false};
+ if(!logged.exchange(true))NBLOG(@"native-metal: newLibraryWithStitchedDescriptor async refused (runtime MSL compiler unavailable)");
+ if(completionHandler)dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT,0),^{completionHandler(nil,nbError(@"runtime stitched library compilation is not supported"));});
+}
 - (id<MTLComputePipelineState>)newComputePipelineStateWithFunction:(id<MTLFunction>)function error:(NSError **)error {
  return [(id<MTLDevice>)self newComputePipelineStateWithFunction:function options:MTLPipelineOptionNone reflection:nil error:error];
 }

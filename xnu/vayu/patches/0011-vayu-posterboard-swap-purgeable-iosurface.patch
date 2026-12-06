@@ -1,0 +1,256 @@
+diff --git a/bsd/vfs/vfs_syscalls.c b/bsd/vfs/vfs_syscalls.c
+index 81d1de4..8cfc24a 100644
+--- a/bsd/vfs/vfs_syscalls.c
++++ b/bsd/vfs/vfs_syscalls.c
+@@ -10433,6 +10433,66 @@ rename(__unused proc_t p, struct rename_args *uap, __unused int32_t *retval)
+ 	           AT_FDCWD, uap->to, UIO_USERSPACE, 0);
+ }
+ 
++#if defined(ARM64_BOARD_CONFIG_SWEET) || defined(ARM64_BOARD_CONFIG_VAYU)
++/*
++ * RENAME_SWAP on a filesystem without it (SWEET HFS: hfs_vnop_renamex supports only VFS_RENAME_EXCL and returns
++ * ENOTSUP). iOS 27's PosterFoundation (pf_nukeDirectoryAtURL "swap failed") and PosterKit (PRUpdatingService
++ * "relocation failed") swap directories with renamex_np(RENAME_SWAP) - APFS has it - so wallpaper extensions
++ * could never publish anything (Settings > Wallpaper / customization crashes). Done here as three exclusive renames
++ * through a temporary name next to @to: to -> tmp, from -> to, tmp -> from, undone step by step if one fails.
++ * Boot-arg sweetswap=0: ENOTSUP.
++ */
++static int
++sweet_rename_swap(vfs_context_t ctx, int fromfd, user_addr_t from, int tofd, user_addr_t to, u_int flags)
++{
++	uint32_t on = 1;
++	(void)PE_parse_boot_argn("sweetswap", &on, sizeof(on));
++	if (!on) {
++		return ENOTSUP;
++	}
++	static volatile SInt32 seq;
++	char *buf = kalloc_data(3 * MAXPATHLEN, Z_WAITOK | Z_ZERO);
++	if (buf == NULL) {
++		return ENOMEM;
++	}
++	char *f = buf, *t = buf + MAXPATHLEN, *tmp = buf + 2 * MAXPATHLEN;
++	size_t n;
++	int error = copyinstr(from, f, MAXPATHLEN, &n);
++	if (error == 0) {
++		error = copyinstr(to, t, MAXPATHLEN, &n);
++	}
++	if (error == 0) {
++		size_t tl = strlen(t);
++		while (tl > 1 && t[tl - 1] == '/') {
++			t[--tl] = 0;
++		}
++		if (snprintf(tmp, MAXPATHLEN, "%s.sweetswap-%d-%u", t, proc_selfpid(), (unsigned)OSIncrementAtomic(&seq)) >=
++		    MAXPATHLEN) {
++			error = ENAMETOOLONG;
++		}
++	}
++	u_int ex = flags | RENAME_EXCL;
++	if (error == 0) {
++		error = renameat_internal(ctx, tofd, CAST_USER_ADDR_T(t), tofd, CAST_USER_ADDR_T(tmp), UIO_SYSSPACE, ex);
++	}
++	if (error == 0) {
++		error = renameat_internal(ctx, fromfd, CAST_USER_ADDR_T(f), tofd, CAST_USER_ADDR_T(t), UIO_SYSSPACE, ex);
++		if (error != 0) {
++			(void)renameat_internal(ctx, tofd, CAST_USER_ADDR_T(tmp), tofd, CAST_USER_ADDR_T(t), UIO_SYSSPACE, ex);
++		} else {
++			error = renameat_internal(ctx, tofd, CAST_USER_ADDR_T(tmp), fromfd, CAST_USER_ADDR_T(f), UIO_SYSSPACE,
++			    ex);
++			if (error != 0) {
++				(void)renameat_internal(ctx, tofd, CAST_USER_ADDR_T(t), fromfd, CAST_USER_ADDR_T(f), UIO_SYSSPACE, ex);
++				(void)renameat_internal(ctx, tofd, CAST_USER_ADDR_T(tmp), tofd, CAST_USER_ADDR_T(t), UIO_SYSSPACE, ex);
++			}
++		}
++	}
++	kfree_data(buf, 3 * MAXPATHLEN);
++	return error;
++}
++#endif
++
+ int
+ renameatx_np(__unused proc_t p, struct renameatx_np_args *uap, __unused int32_t *retval)
+ {
+@@ -10444,8 +10504,15 @@ renameatx_np(__unused proc_t p, struct renameatx_np_args *uap, __unused int32_t
+ 		return EINVAL;
+ 	}
+ 
+-	return renameat_internal(vfs_context_current(), uap->fromfd, uap->from,
+-	           uap->tofd, uap->to, UIO_USERSPACE, uap->flags);
++	int error = renameat_internal(vfs_context_current(), uap->fromfd, uap->from,
++	    uap->tofd, uap->to, UIO_USERSPACE, uap->flags);
++#if defined(ARM64_BOARD_CONFIG_SWEET) || defined(ARM64_BOARD_CONFIG_VAYU)
++	if (error == ENOTSUP && (uap->flags & RENAME_SWAP)) {
++		error = sweet_rename_swap(vfs_context_current(), uap->fromfd, uap->from, uap->tofd, uap->to,
++		    uap->flags & ~RENAME_SWAP);
++	}
++#endif
++	return error;
+ }
+ 
+ int
+@@ -13772,6 +13839,29 @@ unlock:
+ 		}
+ 		/* Invoke the filesystem-specific code */
+ 		error = VNOP_IOCTL(vp, cmd, data, (int)options, ctx);
++#if defined(ARM64_BOARD_CONFIG_SWEET) || defined(ARM64_BOARD_CONFIG_VAYU)
++		/*
++		 * APFSIOC_MARK_PURGEABLE (_IOWR('J', 68, uint64_t) = 0xc0084a44) on HFS: accepted, flags kept in
++		 * xattr com.apple.sweet.purgeable (8 bytes). PosterBoard treats ENOTTY as fatal ("failed to correct
++		 * file purgable" -> createNewStoreCoordinatorWithPath fails for every wallpaper descriptor).
++		 * Boot-arg sweetpurgeable=0 keeps ENOTTY.
++		 */
++#define SWEET_APFS_MARK_PURGEABLE 0xc0084a44UL
++		if (error == ENOTTY && cmd == SWEET_APFS_MARK_PURGEABLE && vp->v_mount != NULL &&
++		    strncmp(vp->v_mount->mnt_vfsstat.f_fstypename, "hfs", MFSNAMELEN) == 0) {
++			uint32_t on = 1;
++			(void)PE_parse_boot_argn("sweetpurgeable", &on, sizeof(on));
++			if (on) {
++				uio_t pu = uio_create(1, 0, UIO_SYSSPACE, UIO_WRITE);
++				if (pu != NULL) {
++					uio_addiov(pu, CAST_USER_ADDR_T(data), sizeof(uint64_t));
++					(void)vn_setxattr(vp, "com.apple.sweet.purgeable", pu, XATTR_NOSECURITY, ctx);
++					uio_free(pu);
++				}
++				error = 0;
++			}
++		}
++#endif
+ 	}
+ 	} /* end switch stmt */
+ 
+diff --git a/iokit/Kernel/arm/SweetSurface.cpp b/iokit/Kernel/arm/SweetSurface.cpp
+index 9080361..14a167b 100644
+--- a/iokit/Kernel/arm/SweetSurface.cpp
++++ b/iokit/Kernel/arm/SweetSurface.cpp
+@@ -70,6 +70,7 @@ enum {
+ #define SWEET_SURFACE_ROW_ALIGN         64
+ #define SWEET_SURFACE_TIMESTAMPS        0x800   /* offset in the state page */
+ #define SWEET_SURFACE_STATE_SEED        0xc     /* u32 in the state page */
++#define SWEET_SURFACE_STATE_USE         0x18    /* u32[2] in the state page (use counts per category) */
+ #define kIOSurfaceLockReadOnly          0x1
+ 
+ static IOLock       *sweet_surface_lock;
+@@ -702,19 +703,36 @@ public:
+ 	IOMemoryMap  *data;
+ 	IOMemoryMap  *state;
+ 	uint32_t      count;
++	uint32_t      use[2];       /* this client's use counts (trap 0/1) per category, taken back on free */
+ 
+-	bool init() APPLE_KEXT_OVERRIDE { return OSObject::init(); }
++	bool init() APPLE_KEXT_OVERRIDE { use[0] = use[1] = 0; return OSObject::init(); }
+ 	void free() APPLE_KEXT_OVERRIDE;
+ };
+ 
+ OSDefineMetaClassAndStructors(SweetSurfaceRef, OSObject);
+ 
++static void
++sweet_surface_use_add(SweetSurface *s, uint32_t category, int32_t delta)
++{
++	if (s == NULL || s->state == NULL || category > 1) {
++		return;
++	}
++	volatile SInt32 *c = (volatile SInt32 *)((uint8_t *)s->state->getBytesNoCopy() + SWEET_SURFACE_STATE_USE + 4 * category);
++	OSAddAtomic(delta, c);
++}
++
+ void
+ SweetSurfaceRef::free()
+ {
+ 	OSSafeReleaseNULL(data);
+ 	OSSafeReleaseNULL(state);
+ 	if (surface != NULL) {
++		for (uint32_t c = 0; c < 2; c++) {
++			if (use[c] != 0) {
++				sweet_surface_use_add(surface, c, -(int32_t)use[c]);
++				use[c] = 0;
++			}
++		}
+ 		sweet_surface_put(surface);
+ 		surface->release();
+ 		surface = NULL;
+@@ -781,6 +799,8 @@ public:
+ 	IOExternalTrap *getTargetAndTrapForIndex(IOService **targetP, UInt32 index) APPLE_KEXT_OVERRIDE;
+ 
+ 	IOReturn trapUseCount(void *id, void *category, void *, void *, void *, void *);
++	IOReturn trapUseDecrement(void *id, void *category, void *, void *, void *, void *);
++	IOReturn useCount(uint32_t id, uint32_t category, int32_t delta);
+ 	IOReturn trapLock(void *id, void *options, void *seedOut, void *, void *, void *);
+ 	IOReturn trapUnlock(void *id, void *options, void *seedOut, void *, void *, void *);
+ 	IOReturn trapRelease(void *id, void *, void *, void *, void *, void *);
+@@ -1439,11 +1459,23 @@ IOSurfaceRootUserClient::externalMethodInner(uint32_t selector, IOExternalMethod
+ 		 * bit). One known reader: Core Image's software context takes its largest
+ 		 * texture from them.
+ 		 */
++#if defined(ARM64_BOARD_CONFIG_VAYU)
++		if (len == 0x28) {
++			put64(limits, 0x08, (uint64_t)SWEET_SURFACE_MAX_DIM * 64);
++			put64(limits, 0x10, SWEET_SURFACE_MAX_DIM);
++			put64(limits, 0x18, SWEET_SURFACE_MAX_DIM);
++		} else {
++			put32(limits, 0x08, SWEET_SURFACE_MAX_DIM * 16);
++			put32(limits, 0x0c, SWEET_SURFACE_MAX_DIM);
++			put32(limits, 0x10, SWEET_SURFACE_MAX_DIM);
++		}
++#else
+ 		if (len == 0x28 && (proc_platform(current_proc()) == 1 || (sweet_speed_flags() & 268435456) != 0)) {
+ 			put64(limits, 0x08, (uint64_t)SWEET_SURFACE_MAX_DIM * 64);
+ 			put64(limits, 0x10, SWEET_SURFACE_MAX_DIM);
+ 			put64(limits, 0x18, SWEET_SURFACE_MAX_DIM);
+ 		}
++#endif
+ 		sweet_surf_log_once("sel", selector);
+ 		return sweet_struct_out(args, limits, len);
+ 	}
+@@ -1555,7 +1587,27 @@ sweet_surface_resnap(SweetSurface *s, const char *when)
+ }
+ 
+ IOReturn
+-IOSurfaceRootUserClient::trapUseCount(void *id, __unused void *category,
++IOSurfaceRootUserClient::useCount(uint32_t id, uint32_t category, int32_t delta)
++{
++	if (category > 1) {
++		return kIOReturnBadArgument;
++	}
++	IOLockLock(fLock);
++	SweetSurfaceRef *ref = findRef(id, NULL);
++	if (ref == NULL || (delta < 0 && ref->use[category] == 0)) {
++		IOLockUnlock(fLock);
++		sweet_surf_log_once(delta > 0 ? "use+ (no surface)" : "use- (none held)", (delta > 0 ? 40 : 42) + category);
++		return ref == NULL ? kIOReturnNotFound : kIOReturnSuccess;
++	}
++	ref->use[category] += delta;
++	sweet_surface_use_add(ref->surface, category, delta);
++	IOLockUnlock(fLock);
++	return kIOReturnSuccess;
++}
++
++/* trap 0: IOSurfaceIncrementUseCount(ForCategory), trap 1: Decrement (id, category) */
++IOReturn
++IOSurfaceRootUserClient::trapUseCount(void *id, void *category,
+     void *, void *, void *, void *)
+ {
+ 	if ((sweet_speed_flags() & 8388608) != 0) {
+@@ -1565,7 +1617,14 @@ IOSurfaceRootUserClient::trapUseCount(void *id, __unused void *category,
+ 			s->release();
+ 		}
+ 	}
+-	return kIOReturnSuccess;
++	return useCount((uint32_t)(uintptr_t)id, (uint32_t)(uintptr_t)category, 1);
++}
++
++IOReturn
++IOSurfaceRootUserClient::trapUseDecrement(void *id, void *category,
++    void *, void *, void *, void *)
++{
++	return useCount((uint32_t)(uintptr_t)id, (uint32_t)(uintptr_t)category, -1);
+ }
+ 
+ static IOReturn
+@@ -1648,7 +1707,7 @@ IOSurfaceRootUserClient::trapRelease(void *id, void *, void *, void *, void *, v
+ 
+ static IOExternalTrap sweet_surface_traps[] = {
+ 	[kSweetSurfaceTrapIncrementUse]  = { NULL, (IOTrap) & IOSurfaceRootUserClient::trapUseCount },
+-	[kSweetSurfaceTrapDecrementUse]  = { NULL, (IOTrap) & IOSurfaceRootUserClient::trapUseCount },
++	[kSweetSurfaceTrapDecrementUse]  = { NULL, (IOTrap) & IOSurfaceRootUserClient::trapUseDecrement },
+ 	[kSweetSurfaceTrapLock]          = { NULL, (IOTrap) & IOSurfaceRootUserClient::trapLock },
+ 	[kSweetSurfaceTrapUnlock]        = { NULL, (IOTrap) & IOSurfaceRootUserClient::trapUnlock },
+ 	[kSweetSurfaceTrapRelease]       = { NULL, (IOTrap) & IOSurfaceRootUserClient::trapRelease },
