@@ -195,6 +195,41 @@ static void vayu_nvt_qup_setup(const char *cmdline)
 	}
 	con_str("NVT", keep ? "qup17 muxed (power kept)" : "qup17 muxed + reset released");
 }
+
+#define BT_TLMM_EAST		0x03500000UL
+#define BT_GCC_VOTE		0x00152014UL
+#define BT_GCC_S3_HALT		0x0011E4D4UL
+#define BT_GCC_S3_CMD		0x0011E4D8UL
+
+static void vayu_bt_qup_setup(const char *cmdline)
+{
+	uint32_t vote, halt;
+	unsigned i;
+
+	if (!nvt_has_word(cmdline, "vayu_bt27=1"))
+		return;
+	/* GPIO 43=CTS (no pull), 44=RTS (pull-down), 45=TX (no pull), 46=RX (pull-up); func 1 = qup13 */
+	nvt_pin_set(BT_TLMM_EAST, 43, 1, 0, 2, 0, 0);
+	nvt_pin_set(BT_TLMM_EAST, 44, 1, 1, 2, 0, 0);
+	nvt_pin_set(BT_TLMM_EAST, 45, 1, 0, 2, 0, 0);
+	nvt_pin_set(BT_TLMM_EAST, 46, 1, 3, 2, 0, 0);
+
+	/* Enable QUP wrapper 2 s_ahb (bit 1), m_ahb (bit 2), and SE3 (bit 7) */
+	vote = nvt_rd(BT_GCC_VOTE);
+	nvt_wr(BT_GCC_VOTE, vote | (1U << 1) | (1U << 2) | (1U << 7));
+	nvt_udelay(200);
+	halt = nvt_rd(BT_GCC_S3_HALT);
+	if (halt & (1U << 31)) {
+		nvt_wr(BT_GCC_S3_CMD, nvt_rd(BT_GCC_S3_CMD) | 1U);
+		for (i = 0; i < 50; i++) {
+			nvt_udelay(100);
+			halt = nvt_rd(BT_GCC_S3_HALT);
+			if (!(halt & (1U << 31)))
+				break;
+		}
+	}
+	con_str("BT", (halt & (1U << 31)) ? "qup13 muxed (se3 clk still off)" : "qup13 muxed + se3 clk ON");
+}
 #endif
 
 /* Bytes a payload takes in the ramdisk: up to the end of its last segment or its ADT. */
@@ -312,6 +347,7 @@ const char *loader_boot_n(uintptr_t dtb, int n)
 
 #if defined(BOARD_VAYU)
 	vayu_nvt_qup_setup(p->cmdline);
+	vayu_bt_qup_setup(p->cmdline);
 #endif
 
 	uintptr_t entry_pa = p->entry_va + pa_of_va_base;
