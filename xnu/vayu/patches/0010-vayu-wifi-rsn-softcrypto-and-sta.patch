@@ -1,5 +1,5 @@
 diff --git a/bsd/dev/vayu_wifi_rsn.c b/bsd/dev/vayu_wifi_rsn.c
-index b0f52a4..18189e1 100644
+index b0f52a4..ef9b4e2 100644
 --- a/bsd/dev/vayu_wifi_rsn.c
 +++ b/bsd/dev/vayu_wifi_rsn.c
 @@ -105,13 +105,272 @@ static struct {
@@ -299,8 +299,46 @@ index b0f52a4..18189e1 100644
  	}
  	return hmac_ok && unwrap_ok;
  }
+@@ -597,7 +858,8 @@ send_eapol(uint16_t key_info, const uint8_t *nonce, const uint8_t *kd, uint16_t
+ 	uint8_t mic[20];
+ 	uint8_t *e = f + 24 + 8, *k;
+ 	uint32_t eapol_len, flen;
+-	uint16_t version = rsn.eapol_ver != 0 ? (uint16_t)rsn.eapol_ver : 1;
++	/* Use 802.1X-2001 (version 1) for 2/4 and 4/4, as wland radio.c does, for broad AP compatibility. */
++	uint16_t version = 1;
+ 	uint8_t desc = rsn.key_ver != 0 ? (uint8_t)rsn.key_ver : 2;
+ 
+ 	if (rsn.ops.tx_data == NULL || kd_len > 64) {
+@@ -1050,13 +1312,23 @@ vayu_rsn_eapol_rx(const uint8_t *eapol, uint32_t len)
+ 	}
+ 	if ((info & KI_PAIRWISE) != 0 && (info & KI_ACK) != 0 && (info & KI_MIC) == 0) {
+ 		if (rsn.state != RSN_WAIT_M1) {
+-			rsn.ignored++;          /* a retransmitted 1/4 after our 2/4: answer again, same PTK */
+-			if (rsn.state == RSN_WAIT_M3 && replay == rsn.anonce_replay) {
+-				(void)send_msg2();
++			if (rsn.state == RSN_WAIT_M3) {
++				if (replay == rsn.anonce_replay) {
++					(void)send_msg2();
++				} else if (replay > rsn.anonce_replay) {
++					if (rsn.msg1s >= 4) {
++						rsn.log("vayu-wifi: W25 S3 4way: ERROR the AP keeps sending message 1 (wrong PMK?)\n");
++						rsn.state = RSN_FAILED;
++						return;
++					}
++					handle_msg1(k, eapol, EAPOL_HDR + body, replay);
++				}
++				return;
+ 			}
++			rsn.ignored++;
+ 			return;
+ 		}
+-		if (rsn.msg1s >= 3) {
++		if (rsn.msg1s >= 4) {
+ 			rsn.log("vayu-wifi: W25 S3 4way: ERROR the AP keeps sending message 1 (wrong PMK?)\n");
+ 			rsn.state = RSN_FAILED;
+ 			return;
 diff --git a/bsd/dev/vayu_wifi_sta.c b/bsd/dev/vayu_wifi_sta.c
-index f45679d..9efdce8 100644
+index f45679d..7a6952a 100644
 --- a/bsd/dev/vayu_wifi_sta.c
 +++ b/bsd/dev/vayu_wifi_sta.c
 @@ -1050,6 +1050,18 @@ ps_off(const struct vayu_scan_ops *o)
@@ -330,7 +368,12 @@ index f45679d..9efdce8 100644
  	o->log("vayu-wifi: W25 S2 join: OK PEER_ASSOC (%s) + VDEV_UP sent\n", st.rsn ? "rsn, 4way" : "open");
  
  	/* W25 S3: the 4-way handshake, driven by the EAPOL frames the HTT rx path hands to vayu_wifi_rsn.c */
-@@ -1368,7 +1381,8 @@ sta_join_do(const struct vayu_scan_ops *o)
+@@ -1364,11 +1377,13 @@ sta_join_do(const struct vayu_scan_ops *o)
+ 		}
+ 		if (!vayu_rsn_keyed()) {
+ 			o->log("vayu-wifi: W25 S3 4way: ERROR no keys in %u ms\n", RSN_WAIT_MS);
++			vayu_scan_tx_stats(0, 0);
+ 			fail = -EAUTH;          /* (the framework turns this into "invalid PMK": a wrong passphrase) */
  			goto teardown;
  		}
  	} else {

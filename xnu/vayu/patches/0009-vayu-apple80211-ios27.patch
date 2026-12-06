@@ -1,5 +1,5 @@
 diff --git a/bsd/dev/hakios.apple80211.c b/bsd/dev/hakios.apple80211.c
-index 9751847..20503ad 100644
+index 9751847..51cc347 100644
 --- a/bsd/dev/hakios.apple80211.c
 +++ b/bsd/dev/hakios.apple80211.c
 @@ -590,9 +590,20 @@ set_scan(const struct apple80211req *request, char *said, size_t said_size)
@@ -24,7 +24,7 @@ index 9751847..20503ad 100644
  	if (!hakios_sta_present()) {
  		return EBUSY;                   /* (the radio is still being brought up: the framework tries again) */
  	}
-@@ -651,8 +662,31 @@ set_join(const struct apple80211req *request, char *said, size_t said_size)
+@@ -651,8 +662,37 @@ set_join(const struct apple80211req *request, char *said, size_t said_size)
  	}
  	asked = kalloc_data(sizeof(*asked), Z_WAITOK | Z_ZERO);
  	what = kalloc_data(sizeof(*what), Z_WAITOK | Z_ZERO);
@@ -40,7 +40,7 @@ index 9751847..20503ad 100644
 +		 * (vs u16 at +6/+8 on iOS 16.5), shifting ssid_length..key by +4 bytes (+0x10..+0x4c).
 +		 */
 +		uint8_t raw[0x4c + 64];
-+		uint32_t a_lo, a_up;
++		uint32_t a_lo, a_up, w4c, w68, w6c, w70;
 +
 +		if ((error = copyin(request->req_data, raw, sizeof(raw))) != 0) {
 +			goto out;
@@ -53,12 +53,18 @@ index 9751847..20503ad 100644
 +		asked->auth_upper = (uint16_t)a_up;
 +		memcpy((uint8_t *)asked + offsetof(struct apple80211_assoc, ssid_length), raw + 0x10,
 +		    offsetof(struct apple80211_assoc, rest) - offsetof(struct apple80211_assoc, ssid_length));
++		memcpy(&w4c, raw + 0x4c, 4);
++		memcpy(&w68, raw + 0x68, 4);
++		memcpy(&w6c, raw + 0x6c, 4);
++		memcpy(&w70, raw + 0x70, 4);
++		printf("apple80211: iOS 27 assoc656 key_flags=%#x key_idx=%#x nz(4c/68/6c/70)=%u/%u/%u/%u\n",
++		    asked->key_flags, asked->key_index, w4c != 0, w68 != 0, w6c != 0, w70 != 0);
 +		memset_s(raw, sizeof(raw), 0, sizeof(raw));
 +	} else if ((error = copyin(request->req_data, asked, offsetof(struct apple80211_assoc, rest))) != 0) {
  		goto out;
  	}
  	/* (lengths and kinds only: the name, the access point and the key stay out of the log) */
-@@ -789,12 +823,15 @@ hakios_apple80211_event(enum hakios_sta_event event, int status)
+@@ -789,12 +829,15 @@ hakios_apple80211_event(enum hakios_sta_event event, int status)
  		lck_mtx_unlock(&apple80211_lock);
  		post(EVENT_SCAN_DONE, NULL, 0);
  		break;
