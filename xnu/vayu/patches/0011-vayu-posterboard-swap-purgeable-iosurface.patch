@@ -1,8 +1,32 @@
 diff --git a/bsd/vfs/vfs_syscalls.c b/bsd/vfs/vfs_syscalls.c
-index 81d1de4..8cfc24a 100644
+index 81d1de4..9435fc8 100644
 --- a/bsd/vfs/vfs_syscalls.c
 +++ b/bsd/vfs/vfs_syscalls.c
-@@ -10433,6 +10433,66 @@ rename(__unused proc_t p, struct rename_args *uap, __unused int32_t *retval)
+@@ -1228,7 +1228,7 @@ mount_common(const char *fstypename, vnode_t pvp, vnode_t vp,
+ 			goto out1;
+ 		}
+ 
+-#if defined(ARM64_BOARD_CONFIG_STARLTE)
++#if defined(ARM64_BOARD_CONFIG_STARLTE) || defined(ARM64_BOARD_CONFIG_VAYU)
+ 		/*
+ 		 * The built-in HFS sets MNT_CPROTECT itself (bsd/sweet_hfs/sweet_hfs_pclass.c, boot-arg
+ 		 * sweetspeed&0x200000) and nothing in user space was told: an update mount keeps it.
+@@ -3844,6 +3844,14 @@ vfs_get_statfs64(struct mount *mp, struct statfs64 *sfs)
+ 	sfs->f_owner = vsfs->f_owner;
+ 	sfs->f_type = mp->mnt_vtable->vfc_typenum;
+ 	sfs->f_flags = mp->mnt_flag & MNT_VISFLAGMASK;
++#if defined(ARM64_BOARD_CONFIG_VAYU)
++	if ((sfs->f_flags & MNT_CPROTECT) != 0) {
++		extern int sweet_hfs_pclass_mntflag(void);
++		if (sweet_hfs_pclass_mntflag() && kauth_cred_getuid(kauth_cred_get()) == 0) {
++			sfs->f_flags &= ~MNT_CPROTECT;
++		}
++	}
++#endif
+ 	sfs->f_fssubtype = vsfs->f_fssubtype;
+ 	sfs->f_flags_ext = vfs_getextflags(mp);
+ 	vfs_getfstypename(mp, sfs->f_fstypename, MFSTYPENAMELEN);
+@@ -10433,6 +10441,66 @@ rename(__unused proc_t p, struct rename_args *uap, __unused int32_t *retval)
  	           AT_FDCWD, uap->to, UIO_USERSPACE, 0);
  }
  
@@ -69,7 +93,7 @@ index 81d1de4..8cfc24a 100644
  int
  renameatx_np(__unused proc_t p, struct renameatx_np_args *uap, __unused int32_t *retval)
  {
-@@ -10444,8 +10504,15 @@ renameatx_np(__unused proc_t p, struct renameatx_np_args *uap, __unused int32_t
+@@ -10444,8 +10512,15 @@ renameatx_np(__unused proc_t p, struct renameatx_np_args *uap, __unused int32_t
  		return EINVAL;
  	}
  
@@ -87,7 +111,7 @@ index 81d1de4..8cfc24a 100644
  }
  
  int
-@@ -13772,6 +13839,29 @@ unlock:
+@@ -13772,6 +13847,29 @@ unlock:
  		}
  		/* Invoke the filesystem-specific code */
  		error = VNOP_IOCTL(vp, cmd, data, (int)options, ctx);

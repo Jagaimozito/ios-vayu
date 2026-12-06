@@ -1553,6 +1553,11 @@ static void waitForResource(id resource) {
 }
 - (void)generateMipmapsForTexture:(id<MTLTexture>)t {
  if(![self textures:NB_OBJECTS(t) count:1])return;
+ if([(NBTexture *)t pixelFormat]==(MTLPixelFormat)43) {
+  static std::atomic<bool> logged{false};
+  if(!logged.exchange(true))NBLOG(@"native-metal: skipping generateMipmapsForTexture on BGR5A1Unorm (preserving mip 0)");
+  return;
+ }
  if([(NBTexture *)t surface])[self.commandBuffer.writtenSurfaces addObject:t];
  [self check:nmb_blit_generate_mipmaps(self.handle,[(NBTexture *)t handle]) what:"generateMipmapsForTexture"];
 }
