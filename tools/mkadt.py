@@ -84,10 +84,11 @@ D22AP_ADT = os.path.join(os.path.dirname(os.path.abspath(__file__)), '../researc
 # chip-id, ECID and /chosen/manifest-properties stay as before on purpose: IOPlatformUUID (ByHost prefs, the
 # kernel's migration-skip plist A9683613-...) is derived from chip-id + ECID, and cryptexd already accepts them.
 D73AP_ADT = os.path.join(os.path.dirname(os.path.abspath(__file__)), '../research/ios26/d73ap.adt')
-IDENTITY = sys.argv[sys.argv.index('--identity') + 1] if '--identity' in sys.argv else 'd22'
-if IDENTITY not in ('d22', 'd73'):
-    sys.exit('--identity: d22 (iPhone X, default) or d73 (iPhone 14 Pro)')
-IDENT_ADT = D73AP_ADT if IDENTITY == 'd73' else D22AP_ADT
+N104AP_ADT = os.path.join(os.path.dirname(os.path.abspath(__file__)), '../research/ios27/n104ap.adt')
+IDENTITY = sys.argv[sys.argv.index('--identity') + 1] if '--identity' in sys.argv else ('n104' if VAYU else 'd22')
+if IDENTITY not in ('d22', 'd73', 'n104'):
+    sys.exit('--identity: d22 (iPhone X), n104 (iPhone 11 / vayu iOS 27), or d73 (iPhone 14 Pro)')
+IDENT_ADT = D73AP_ADT if IDENTITY == 'd73' else (N104AP_ADT if IDENTITY == 'n104' else D22AP_ADT)
 
 
 def d22ap_product_child(child, path=None):
@@ -416,15 +417,53 @@ def build(seed=None, qemu=False, highmem=False):
     # dram-size we expose, so XNU maps it but never allocates into it.
     pram = node('pram', [ph(), ('reg', u64(panic_base) + u64(PANIC_LOG_SIZE))])
 
-    # Identity of the iPhone X whose userland runs here: compatible[0] is
-    # hw.model/hw.target (D22AP), model is hw.machine/hw.product
-    # (iPhone10,3). 'xiaomi,sweet' stays for SweetPlatformExpert matching.
-    IDENT = ('D73AP', 'iPhone15,2', 'D73') if IDENTITY == 'd73' else ('D22AP', 'iPhone10,3', 'D22')
+    # Identity of the iOS userland running here: compatible[0] is hw.model/hw.target,
+    # model is hw.machine/hw.product. 'xiaomi,sweet' stays for SweetPlatformExpert matching.
+    if IDENTITY == 'd73':
+        IDENT = ('D73AP', 'iPhone15,2', 'D73')
+    elif IDENTITY == 'n104':
+        IDENT = ('N104AP', 'iPhone12,1', 'N104')
+    else:
+        IDENT = ('D22AP', 'iPhone10,3', 'D22')
+
+    if VAYU and product_props:
+        # Audited POCO X3 Pro (vayu) /product overrides: align graphics family with
+        # HakiosMetal/Turnip TARGET_FAMILIES (Apple1..Apple3), align artwork scale/subtype
+        # with 1125x2436 @3x + Dynamic Island (2556), and disable unimplemented Apple features.
+        vayu_overrides = {
+            'graphics-featureset-class': cstr('APPLE3'),
+            'graphics-featureset-fallbacks': cstr('APPLE3v1:APPLE2:APPLE1:GLES2,0'),
+            'artwork-scale-factor': u32(3),
+            'artwork-device-subtype': u32(2556),
+            'device-perf-memory-class': u32(3),
+            'builtin-mics': u32(2),
+            'allow-32bit-apps': u32(0),
+            'nfc-express': u32(0),
+            'alisha': u32(0),
+            'find-my': u32(0),
+            'low-power-wallet-mode': u32(0),
+            'low-power-express': u32(0),
+            'gps-capable': u32(0),
+            'car-integration': u32(0),
+            'watch-companion': u32(0),
+            'personal-hotspot': u32(0),
+            'supports-on-device-siri': u32(0),
+            'offline-dictation': u32(0),
+            'assistant': u32(0),
+        }
+        product_props = [(k, vayu_overrides.get(k, v)) for k, v in product_props]
+        existing_pk = {k for k, _ in product_props}
+        for k, v in vayu_overrides.items():
+            if k not in existing_pk:
+                product_props.append((k, v))
+        product = [node('product', [ph()] + product_props, product_children)]
+
     if product_props:
         print(f'/product ({IDENTITY}): ' + ' '.join(k for k, v in product_props), file=sys.stderr)
+    soc_compat = 'qcom,sm8150' if VAYU else 'qcom,sm7150'
     return node('device-tree', [
         ph(),
-        ('compatible', cstr(IDENT[0]) + cstr(IDENT[1]) + cstr('xiaomi,sweet') + cstr('qcom,sm7150') + cstr('AppleARM')),
+        ('compatible', cstr(IDENT[0]) + cstr(IDENT[1]) + cstr('xiaomi,sweet') + cstr(soc_compat) + cstr('AppleARM')),
         ('model', cstr(IDENT[1])),
         ('target-type', cstr(IDENT[2])),
         ('target-sub-type', cstr(IDENT[0])),
