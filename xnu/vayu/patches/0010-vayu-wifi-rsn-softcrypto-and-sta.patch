@@ -1,0 +1,342 @@
+diff --git a/bsd/dev/vayu_wifi_rsn.c b/bsd/dev/vayu_wifi_rsn.c
+index b0f52a4..18189e1 100644
+--- a/bsd/dev/vayu_wifi_rsn.c
++++ b/bsd/dev/vayu_wifi_rsn.c
+@@ -105,13 +105,272 @@ static struct {
+ 	int (*log)(const char *format, ...) __printflike(1, 2);
+ } rsn;
+ 
+-/* ---- crypto through libkern's provider -------------------------------------------------------- */
++/* ---- software fallback: iOS 27 boots without the corecrypto kext, so g_crypto_funcs stays NULL ---- */
++
++struct soft_sha1 {
++	uint32_t h[5];
++	uint64_t len;
++	uint8_t buf[64];
++	uint32_t used;
++};
++
++static uint32_t
++soft_rol32(uint32_t v, unsigned n)
++{
++	return (v << n) | (v >> (32U - n));
++}
++
++static void
++soft_sha1_block(struct soft_sha1 *c, const uint8_t *p)
++{
++	uint32_t w[80], a, b, d, e, f, k, t, cc;
++	unsigned i;
++
++	for (i = 0; i < 16; i++) {
++		w[i] = ((uint32_t)p[4 * i] << 24) | ((uint32_t)p[4 * i + 1] << 16) | ((uint32_t)p[4 * i + 2] << 8) |
++		    (uint32_t)p[4 * i + 3];
++	}
++	for (i = 16; i < 80; i++) {
++		w[i] = soft_rol32(w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16], 1);
++	}
++	a = c->h[0];
++	b = c->h[1];
++	cc = c->h[2];
++	d = c->h[3];
++	e = c->h[4];
++	for (i = 0; i < 80; i++) {
++		if (i < 20) {
++			f = (b & cc) | (~b & d);
++			k = 0x5a827999U;
++		} else if (i < 40) {
++			f = b ^ cc ^ d;
++			k = 0x6ed9eba1U;
++		} else if (i < 60) {
++			f = (b & cc) | (b & d) | (cc & d);
++			k = 0x8f1bbcdcU;
++		} else {
++			f = b ^ cc ^ d;
++			k = 0xca62c1d6U;
++		}
++		t = soft_rol32(a, 5) + f + e + k + w[i];
++		e = d;
++		d = cc;
++		cc = soft_rol32(b, 30);
++		b = a;
++		a = t;
++	}
++	c->h[0] += a;
++	c->h[1] += b;
++	c->h[2] += cc;
++	c->h[3] += d;
++	c->h[4] += e;
++	memset(w, 0, sizeof(w));
++}
++
++static void
++soft_sha1_init(struct soft_sha1 *c)
++{
++	c->h[0] = 0x67452301U;
++	c->h[1] = 0xefcdab89U;
++	c->h[2] = 0x98badcfeU;
++	c->h[3] = 0x10325476U;
++	c->h[4] = 0xc3d2e1f0U;
++	c->len = 0;
++	c->used = 0;
++}
++
++static void
++soft_sha1_update(struct soft_sha1 *c, const uint8_t *p, uint32_t n)
++{
++	c->len += n;
++	while (n != 0) {
++		uint32_t take = 64U - c->used;
++
++		if (take > n) {
++			take = n;
++		}
++		memcpy(c->buf + c->used, p, take);
++		c->used += take;
++		p += take;
++		n -= take;
++		if (c->used == 64U) {
++			soft_sha1_block(c, c->buf);
++			c->used = 0;
++		}
++	}
++}
++
++static void
++soft_sha1_final(struct soft_sha1 *c, uint8_t out[20])
++{
++	uint64_t bits = c->len * 8U;
++	uint8_t pad = 0x80, zero = 0, lenb[8];
++	unsigned i;
++
++	soft_sha1_update(c, &pad, 1);
++	while (c->used != 56U) {
++		soft_sha1_update(c, &zero, 1);
++	}
++	for (i = 0; i < 8; i++) {
++		lenb[i] = (uint8_t)(bits >> (56U - 8U * i));
++	}
++	soft_sha1_update(c, lenb, 8);
++	for (i = 0; i < 5; i++) {
++		out[4 * i] = (uint8_t)(c->h[i] >> 24);
++		out[4 * i + 1] = (uint8_t)(c->h[i] >> 16);
++		out[4 * i + 2] = (uint8_t)(c->h[i] >> 8);
++		out[4 * i + 3] = (uint8_t)c->h[i];
++	}
++	memset(c, 0, sizeof(*c));
++}
++
++static void
++soft_hmac_sha1(const uint8_t *key, uint32_t key_len, const uint8_t *data, uint32_t data_len, uint8_t out[20])
++{
++	struct soft_sha1 c;
++	uint8_t k[64], pad[64], inner[20];
++	unsigned i;
++
++	memset(k, 0, sizeof(k));
++	if (key_len > 64U) {
++		soft_sha1_init(&c);
++		soft_sha1_update(&c, key, key_len);
++		soft_sha1_final(&c, k);
++	} else {
++		memcpy(k, key, key_len);
++	}
++	for (i = 0; i < 64; i++) {
++		pad[i] = k[i] ^ 0x36;
++	}
++	soft_sha1_init(&c);
++	soft_sha1_update(&c, pad, 64);
++	soft_sha1_update(&c, data, data_len);
++	soft_sha1_final(&c, inner);
++	for (i = 0; i < 64; i++) {
++		pad[i] = k[i] ^ 0x5c;
++	}
++	soft_sha1_init(&c);
++	soft_sha1_update(&c, pad, 64);
++	soft_sha1_update(&c, inner, 20);
++	soft_sha1_final(&c, out);
++	memset(k, 0, sizeof(k));
++	memset(pad, 0, sizeof(pad));
++	memset(inner, 0, sizeof(inner));
++}
++
++static uint8_t soft_aes_sbox[256], soft_aes_inv[256];
++static bool soft_aes_ready;
++
++static uint8_t
++soft_rol8(uint8_t v, unsigned n)
++{
++	return (uint8_t)((v << n) | (v >> (8U - n)));
++}
++
++static void
++soft_aes_tables(void)
++{
++	uint8_t p = 1, q = 1;
++	unsigned i;
++
++	if (soft_aes_ready) {
++		return;
++	}
++	do {
++		p = (uint8_t)(p ^ (uint8_t)(p << 1) ^ ((p & 0x80) ? 0x1b : 0));
++		q ^= (uint8_t)(q << 1);
++		q ^= (uint8_t)(q << 2);
++		q ^= (uint8_t)(q << 4);
++		if (q & 0x80) {
++			q ^= 0x09;
++		}
++		soft_aes_sbox[p] = (uint8_t)(q ^ soft_rol8(q, 1) ^ soft_rol8(q, 2) ^ soft_rol8(q, 3) ^ soft_rol8(q, 4) ^ 0x63);
++	} while (p != 1);
++	soft_aes_sbox[0] = 0x63;
++	for (i = 0; i < 256; i++) {
++		soft_aes_inv[soft_aes_sbox[i]] = (uint8_t)i;
++	}
++	soft_aes_ready = true;
++}
++
++static uint8_t
++soft_gmul(uint8_t a, uint8_t b)
++{
++	uint8_t r = 0;
++
++	while (b != 0) {
++		if (b & 1) {
++			r ^= a;
++		}
++		a = (uint8_t)((a << 1) ^ ((a & 0x80) ? 0x1b : 0));
++		b >>= 1;
++	}
++	return r;
++}
++
++static void
++soft_aes128_decrypt(const uint8_t key[16], const uint8_t in[16], uint8_t out[16])
++{
++	uint8_t rk[176], s[16], t[16], rcon = 1;
++	unsigned i, r, c;
++
++	soft_aes_tables();
++	memcpy(rk, key, 16);
++	for (i = 16; i < 176; i += 4) {
++		uint8_t w0 = rk[i - 4], w1 = rk[i - 3], w2 = rk[i - 2], w3 = rk[i - 1];
++
++		if (i % 16 == 0) {
++			uint8_t tmp = w0;
++
++			w0 = (uint8_t)(soft_aes_sbox[w1] ^ rcon);
++			w1 = soft_aes_sbox[w2];
++			w2 = soft_aes_sbox[w3];
++			w3 = soft_aes_sbox[tmp];
++			rcon = (uint8_t)((rcon << 1) ^ ((rcon & 0x80) ? 0x1b : 0));
++		}
++		rk[i] = rk[i - 16] ^ w0;
++		rk[i + 1] = rk[i - 15] ^ w1;
++		rk[i + 2] = rk[i - 14] ^ w2;
++		rk[i + 3] = rk[i - 13] ^ w3;
++	}
++	for (i = 0; i < 16; i++) {
++		s[i] = in[i] ^ rk[160 + i];
++	}
++	for (r = 9;; r--) {
++		for (c = 0; c < 4; c++) {
++			for (i = 0; i < 4; i++) {
++				t[i + 4 * c] = soft_aes_inv[s[i + 4 * ((c + 4 - i) % 4)]];
++			}
++		}
++		for (i = 0; i < 16; i++) {
++			t[i] ^= rk[16 * r + i];
++		}
++		if (r == 0) {
++			memcpy(out, t, 16);
++			break;
++		}
++		for (c = 0; c < 4; c++) {
++			uint8_t a0 = t[4 * c], a1 = t[4 * c + 1], a2 = t[4 * c + 2], a3 = t[4 * c + 3];
++
++			s[4 * c] = soft_gmul(a0, 14) ^ soft_gmul(a1, 11) ^ soft_gmul(a2, 13) ^ soft_gmul(a3, 9);
++			s[4 * c + 1] = soft_gmul(a0, 9) ^ soft_gmul(a1, 14) ^ soft_gmul(a2, 11) ^ soft_gmul(a3, 13);
++			s[4 * c + 2] = soft_gmul(a0, 13) ^ soft_gmul(a1, 9) ^ soft_gmul(a2, 14) ^ soft_gmul(a3, 11);
++			s[4 * c + 3] = soft_gmul(a0, 11) ^ soft_gmul(a1, 13) ^ soft_gmul(a2, 9) ^ soft_gmul(a3, 14);
++		}
++	}
++	memset(rk, 0, sizeof(rk));
++	memset(s, 0, sizeof(s));
++	memset(t, 0, sizeof(t));
++}
++
++/* ---- crypto through libkern's provider (with software fallback) ---------------------------- */
+ 
+ static bool
+ sha1_hmac(const uint8_t *key, uint32_t key_len, const uint8_t *data, uint32_t data_len, uint8_t out[20])
+ {
+ 	if (g_crypto_funcs == NULL || g_crypto_funcs->cchmac_fn == NULL || g_crypto_funcs->ccsha1_di == NULL) {
+-		return false;
++		soft_hmac_sha1(key, key_len, data, data_len, out);
++		return true;
+ 	}
+ 	g_crypto_funcs->cchmac_fn(g_crypto_funcs->ccsha1_di, key_len, key, data_len, data, out);
+ 	return true;
+@@ -226,7 +485,8 @@ aes_ecb_decrypt(const uint8_t key[16], const uint8_t in[16], uint8_t out[16])
+ 
+ 	if (g_crypto_funcs == NULL || (ecb = g_crypto_funcs->ccaes_ecb_decrypt) == NULL ||
+ 	    ecb->size > sizeof(ctx) || ecb->init == NULL || ecb->ecb == NULL) {
+-		return false;
++		soft_aes128_decrypt(key, in, out);
++		return true;
+ 	}
+ 	if (ecb->init(ecb, (ccecb_ctx *)ctx, 16, key) != 0) {
+ 		return false;
+@@ -329,8 +589,9 @@ crypto_selftest(void)
+ 	hmac_ok = sha1_hmac(key, sizeof(key), text, sizeof(text), out) && memcmp(out, mac, sizeof(mac)) == 0;
+ 	unwrap_ok = aes_unwrap(kek, wrapped, sizeof(wrapped), unwrapped) && memcmp(unwrapped, plain, 16) == 0;
+ 	if (rsn.log != NULL) {
+-		rsn.log("vayu-wifi: W25 S3 crypto: %s hmac-sha1 %u rfc3394 %u\n",
+-		    hmac_ok && unwrap_ok ? "OK" : "ERROR", hmac_ok ? 1 : 0, unwrap_ok ? 1 : 0);
++		rsn.log("vayu-wifi: W25 S3 crypto: %s hmac-sha1 %u rfc3394 %u%s\n",
++		    hmac_ok && unwrap_ok ? "OK" : "ERROR", hmac_ok ? 1 : 0, unwrap_ok ? 1 : 0,
++		    g_crypto_funcs == NULL ? " (soft)" : "");
+ 	}
+ 	return hmac_ok && unwrap_ok;
+ }
+diff --git a/bsd/dev/vayu_wifi_sta.c b/bsd/dev/vayu_wifi_sta.c
+index f45679d..9efdce8 100644
+--- a/bsd/dev/vayu_wifi_sta.c
++++ b/bsd/dev/vayu_wifi_sta.c
+@@ -1050,6 +1050,18 @@ ps_off(const struct vayu_scan_ops *o)
+ 	return wmi_cmd(o, m, CMD_STA_PS_MODE, sizeof(m));
+ }
+ 
++static int
++peer_authorize(const struct vayu_scan_ops *o)
++{
++	uint8_t m[4 + 4 + 20], *p = put_tlv(m + 4, TAG_PEER_SET_PARAM, 20);
++
++	p = put32(p, 0);
++	p = put_mac(p, st.bssid);
++	p = put32(p, 3U);               /* PEER_PARAM_AUTHORIZE */
++	(void)put32(p, 1U);
++	return wmi_cmd(o, m, CMD_PEER_SET_PARAM, sizeof(m));
++}
++
+ /* ------------------------------------------------------------ W25r: a join for iOS, and the loop that stays */
+ 
+ /* Everything a join decides, cleared; what outlives a join (the address, the management page) stays. */
+@@ -1330,6 +1342,7 @@ sta_join_do(const struct vayu_scan_ops *o)
+ 		o->log("vayu-wifi: W25 S2 join: ERROR VDEV_UP not sent\n");
+ 		goto teardown;
+ 	}
++	(void)ps_off(o);
+ 	o->log("vayu-wifi: W25 S2 join: OK PEER_ASSOC (%s) + VDEV_UP sent\n", st.rsn ? "rsn, 4way" : "open");
+ 
+ 	/* W25 S3: the 4-way handshake, driven by the EAPOL frames the HTT rx path hands to vayu_wifi_rsn.c */
+@@ -1368,7 +1381,8 @@ sta_join_do(const struct vayu_scan_ops *o)
+ 			goto teardown;
+ 		}
+ 	} else {
+-		o->log("vayu-wifi: W25 S3 4way: OK not needed (open network)\n");
++		(void)peer_authorize(o);
++		o->log("vayu-wifi: W25 S3 4way: OK not needed (open network, peer authorized)\n");
+ 	}
+ 
+ 	/* W25 S4: en0 over the link */
