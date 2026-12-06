@@ -1,0 +1,64 @@
+name: hal-ios27-vayu
+
+on:
+  workflow_dispatch:
+
+concurrency:
+  group: hal-ios27-vayu-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: macos-15-intel
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Select Xcode and iPhoneOS SDK
+        run: |
+          XC=$(ls -d /Applications/Xcode_16*.app 2>/dev/null | sort -V | tail -1 || true)
+          [ -n "$XC" ] || XC=$(ls -d /Applications/Xcode*.app 2>/dev/null | sort -V | tail -1)
+          echo "Selected Xcode: $XC"
+          echo "DEVELOPER_DIR=$XC/Contents/Developer" >> "$GITHUB_ENV"
+          sudo xcode-select -s "$XC"
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-path
+
+      - name: Build HakiosAudio.driver and ISP.mediacapture (arm64, no PAC)
+        run: |
+          set -euo pipefail
+          SDK=$(xcrun --sdk iphoneos --show-sdk-path)
+          mkdir -p out/HakiosAudio.driver out/MediaCapture
+
+          # 1. HakiosAudio.driver (Audio HAL plugin for /dev/hakios-audio)
+          xcrun --sdk iphoneos clang -arch arm64 -miphoneos-version-min=16.0 -isysroot "$SDK" \
+            -O1 -Wall -bundle -framework CoreFoundation \
+            -o out/HakiosAudio.driver/HakiosAudio userland/audio/audio_plugin.c
+          codesign -s - -f out/HakiosAudio.driver/HakiosAudio
+          cp userland/audio/audio_plugin.plist out/HakiosAudio.driver/Info.plist
+          chmod 0755 out/HakiosAudio.driver out/HakiosAudio.driver/HakiosAudio
+          chmod 0644 out/HakiosAudio.driver/Info.plist
+          plutil -lint out/HakiosAudio.driver/Info.plist
+
+          # 2. ISP.mediacapture (Camera FigCaptureDevice plugin for /dev/hakios-camera)
+          xcrun --sdk iphoneos clang -arch arm64 -miphoneos-version-min=16.0 -isysroot "$SDK" \
+            -O2 -Wall -Wno-unused-function -bundle \
+            -framework CoreFoundation -framework CoreMedia -framework CoreVideo \
+            -framework IOSurface -framework Metal \
+            -o out/MediaCapture/ISP.mediacapture \
+            userland/camera/camera_device.c \
+            userland/camera/camera_isp.c \
+            userland/camera/synth_camera.c \
+            userland/camera/camera_source.c \
+            userland/camera/capture_hooks.c -lobjc
+          codesign -s - -f out/MediaCapture/ISP.mediacapture
+          chmod 0755 out/MediaCapture/ISP.mediacapture
+
+          file out/HakiosAudio.driver/HakiosAudio out/MediaCapture/ISP.mediacapture
+          ls -la out/HakiosAudio.driver out/MediaCapture
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: hal-ios27-vayu
+          path: out/
+          retention-days: 14
