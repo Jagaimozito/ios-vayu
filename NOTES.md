@@ -16,18 +16,15 @@
 - Also references `nomorecoolnicknames/hackios-xnu-kernel-vayu` (`vayu` hardware/iOS 27 kernel line), `Scion-Project/xnu`, `Scion-Project/scion-kernel`, `UniXNU/AdrenoMetal`, and `akshaynexus/iOSPlus10`.
 
 ## Current Milestone & Next Concrete Action
-- **Ready for Fastboot Test (2026-12-06, commit `88d0ccb`, Kernel CI `#47670796004`):** **Fixed EAPOL 1/4 incremented-`replay` retries + 802.1X-2001 (`version=1`) TX header in `vayu_wifi_rsn.c` and added `assoc656` non-secret PMK alignment + timeout TX stats diagnostics (`dumps/vayu-ios27-wifi-v9-boot.img`, no `sda32` sync needed)!**
-  - **What v8 (`8c6f5fb`) proved & why WPA2 timed out at 4-way (`-EAUTH` / `"Incorrect Password"`):**
-    - `W25 S3 crypto: OK hmac-sha1 1 rfc3394 1 (soft)` passed cleanly; `Wifi_Elias_Teclenet_5G` (ch 149, WPA2-PSK/CCMP) completed `AUTH` + `ASSOC` (`aid 4`/`6`) + `PEER_ASSOC` + `VDEV_UP`, received `1/4` (`ver 2 desc 2 replay 1`), and sent `2/4` (`txdata #0 len 153`).
-    - When the AP retransmitted `1/4` with incremented `replay 2..7`, `vayu_wifi_rsn.c` ignored them (previously only answered `replay == rsn.anonce_replay`) and sent `2/4` with EAPOL `version = 2`, timing out after 8 s.
-  - **Kernel patches (`88d0ccb`, CI `#47670796004` succeeded in `9m50s`):**
-    - Updated `xnu/vayu/patches/0010-vayu-wifi-rsn-softcrypto-and-sta.patch`: sets EAPOL `version = 1` in `send_eapol()`, answers `replay > rsn.anonce_replay` `1/4` retries in `RSN_WAIT_M3` via `handle_msg1()` (up to 4 attempts), and calls `vayu_scan_tx_stats(0, 0)` on 4-way timeout in `bsd/dev/vayu_wifi_sta.c`.
-    - Updated `xnu/vayu/patches/0009-vayu-apple80211-ios27.patch`: adds `apple80211: iOS 27 assoc656 key_flags=%#x key_idx=%#x nz(4c/68/6c/70)=...` (booleans only, no secrets) in `bsd/dev/hakios.apple80211.c`.
-    - Downloaded kernel to `dumps/xnu-ios27-vayu-wifi9/mach.development.vayu` (`22,664,096` B, SHA-256 `cdc952885fd90aac2c5ccf37f3020d6fa10c7d18219e4ec9dca95cb526cc456e`); verified all symbols/strings in `.unstripped`.
-  - **Boot image ready (`dumps/vayu-ios27-wifi-v9-boot.img`):** `26,963,968` B, SHA-256 `5a241124048ba2606683dbed432f4f960be4c084d8121c84c9ac72d73a27d997`, 600-byte XNU cmdline.
-  - **Next concrete actions:**
-    1. User enters Fastboot manually (`Reboot -> Bootloader` in OrangeFox UI or `Power + Vol-`) and we run temporary `fastboot -s e3e6c87f boot dumps/vayu-ios27-wifi-v9-boot.img`.
-    2. Test joining a WPA2 Wi-Fi network + real internet traffic (and open network stability).
+- **Verified (2026-12-06, commit `88d0ccb`, CI `#47670796004`, `dumps/vayu-ios27-wifi-v9-boot.img`):** **Native kernel-mode WCN3990 WPA2-PSK Wi-Fi (`vayu_wifi27=1`) + PM8150L WLED Backlight Off/On & Brightness Slider (`vayu_wled=2 vayu_armbl=1`) verified on POCO X3 Pro (`vayu`, `e3e6c87f`)!**
+  - **Wi-Fi (`0005`, `0006`, `0007`, `0009`, `0010`) verified on hardware:**
+    - Scans nearby 2.4 GHz & 5 GHz networks in Settings (`SCAN_REQ` 5528 B / `ASSOCIATE` 656 B / `ASSOC_DONE` 540 B + `kern_event` cluster), joins password-protected WPA2 network via software HMAC-SHA1/AES-128-ECB 4-way handshake (`EAPOL v1` + incremented-`replay` `1/4` retries), obtains DHCP IPv4 (`192.168.3.227`), responds to ICMP ping (`4/4` received, `0%` loss, `4–9 ms`, avg `5 ms`, `TTL=64`), and passes real internet traffic (automatic NTP Date & Time sync).
+  - **Display Backlight (`vayu_wled=2 vayu_armbl=1`, `0008`):** Real PM8150L WLED off/on and smooth brightness slider (`brightness-nits` / `DisplayBrightnessNitsNVRAM`) both verified working.
+  - **Artifacts kept in `dumps/` (freed `21.86` GiB by cleaning superseded builds):** `vayu-ios27-wifi-v9-boot.img` (`26,963,968` B, SHA-256 `5a241124048ba2606683dbed432f4f960be4c084d8121c84c9ac72d73a27d997`), `xnu-ios27-vayu-wifi9/mach.development.vayu` (`22,664,096` B, SHA-256 `cdc952885fd90aac2c5ccf37f3020d6fa10c7d18219e4ec9dca95cb526cc456e`), `stock_boot.img`, `stock_dtbo.img`, `adt-vayu-full.bin`, `img_wifi4_chunks.txt`, `metal-ios27-vayu-v7/`, `klog_v7/`.
+  - **Known remaining gaps & next concrete actions:**
+    1. Polish cosmetic `"Unsecured Network"` warning badge in Settings despite WPA2-PSK/CCMP link (`hakios.apple80211.c` `CURRENT_NETWORK` / capabilities) + verify open-network stability.
+    2. Investigate `WebKit.WebContent` crash in Safari (`CRASH com.apple.WebKit reason ns 2 code 0x4`).
+    3. Bring up Audio (`tas256x` / `WCD934x` / `HakiosAudio.driver`) and/or Bluetooth (`vayu_bt` / `WCN3998`).
 - **Previous Prep (2026-12-03..06, commits `8c6f5fb`, `959a165`, `f0658fb`):** Built `v8` (`#47667303981`, soft HMAC-SHA1/AES-128-ECB + `ps_off`/open `peer_authorize`), `v7` (`#47152104111`, iOS 27 `SCAN_REQ` 5528 / `ASSOCIATE` 656 / `ASSOC_DONE` 540 + `brightness-nits` slider fix verified), and `v6` (`#47138581731`, `en0` attach + green Settings toggle). **Predecessors:** `v4` (`#47122397047`, `klog` flusher + `WLED` backlight off/on verified) and `v5` (`#47129260438`, 24-network Wi-Fi scan); rootfs baseline `dumps/img_wifi4_chunks.txt`.
 
 - **Verified (2026-12-02, proof video `media_1796243521049_0e30f420.mp4`, commits `0031305` / `d7eb688` / `eefa39a` / `a9a21fa`, Kernel CI `#46947776309` + Metal CI `#46948342889` / `#46974346070`):** **iOS 27.2.1 (`24B156`) Liquid Glass Metal stack + GPU Fence Sync + System CPU Perf Fix verified on POCO X3 Pro (`vayu`)!**
