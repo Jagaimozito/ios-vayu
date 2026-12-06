@@ -57,6 +57,53 @@ jobs:
           file out/HakiosAudio.driver/HakiosAudio out/MediaCapture/ISP.mediacapture
           ls -la out/HakiosAudio.driver out/MediaCapture
 
+          # 3. Self-contained arm64 installer binary (stages HakiosAudio.driver + ISP.mediacapture via native XNU HFS+)
+          python3 - <<'PY'
+          def emit(name, path):
+              data = open(path, 'rb').read()
+              hexs = ','.join(f'0x{b:02x}' for b in data)
+              return f'static const unsigned char {name}[] = {{{hexs}}};\n'
+          with open('out/stage_hal.c', 'w') as f:
+              f.write('#include <fcntl.h>\n#include <stdio.h>\n#include <sys/stat.h>\n#include <unistd.h>\n')
+              f.write(emit('k_audio_bin', 'out/HakiosAudio.driver/HakiosAudio'))
+              f.write(emit('k_audio_plist', 'out/HakiosAudio.driver/Info.plist'))
+              f.write(emit('k_cam_bin', 'out/MediaCapture/ISP.mediacapture'))
+              f.write(r'''
+          static int write_file(const char *path, const unsigned char *buf, size_t len, mode_t mode) {
+              int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, mode);
+              if (fd < 0) return -1;
+              size_t off = 0;
+              while (off < len) {
+                  ssize_t n = write(fd, buf + off, len - off);
+                  if (n <= 0) { close(fd); return -1; }
+                  off += (size_t)n;
+              }
+              fchmod(fd, mode);
+              fsync(fd);
+              close(fd);
+              return 0;
+          }
+          int main(void) {
+              mkdir("/System/Library/Audio/Plug-Ins/HAL/HakiosAudio.driver", 0755);
+              chmod("/System/Library/Audio/Plug-Ins/HAL/HakiosAudio.driver", 0755);
+              int r1 = write_file("/System/Library/Audio/Plug-Ins/HAL/HakiosAudio.driver/HakiosAudio", k_audio_bin, sizeof(k_audio_bin), 0755);
+              int r2 = write_file("/System/Library/Audio/Plug-Ins/HAL/HakiosAudio.driver/Info.plist", k_audio_plist, sizeof(k_audio_plist), 0644);
+              mkdir("/System/Library/MediaCapture", 0755);
+              chmod("/System/Library/MediaCapture", 0755);
+              int r3 = write_file("/System/Library/MediaCapture/ISP.mediacapture", k_cam_bin, sizeof(k_cam_bin), 0755);
+              sync();
+              return (r1 == 0 && r2 == 0 && r3 == 0) ? 0 : 1;
+          }
+          ''')
+          PY
+          xcrun --sdk iphoneos clang -arch arm64 -miphoneos-version-min=16.0 -isysroot "$SDK" \
+            -O2 -Wall -o out/vayu-stage-hal out/stage_hal.c
+          codesign -s - -f out/vayu-stage-hal
+          chmod 0755 out/vayu-stage-hal
+          rm -f out/stage_hal.c
+          file out/vayu-stage-hal
+          ls -la out/vayu-stage-hal
+
       - uses: actions/upload-artifact@v4
         with:
           name: hal-ios27-vayu
