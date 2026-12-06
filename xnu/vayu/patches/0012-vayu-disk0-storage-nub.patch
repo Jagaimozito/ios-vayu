@@ -1,7 +1,7 @@
 diff --git a/bsd/dev/vayu_ufs.c b/bsd/dev/vayu_ufs.c
 --- a/bsd/dev/vayu_ufs.c
 +++ b/bsd/dev/vayu_ufs.c
-@@ -682,6 +682,18 @@ sweet_ufs_rootdev(dev_t *dev)
+@@ -682,6 +682,19 @@ sweet_ufs_rootdev(dev_t *dev)
  	printf("VAYU: ufsroot0 is %s, %llu MB, %s through the loader\n", name, ufs_part_bytes(index) >> 20,
  	    ufs_cow_on ? "RAM-COW read/write, base read only" : "read only");
  	return 0;
