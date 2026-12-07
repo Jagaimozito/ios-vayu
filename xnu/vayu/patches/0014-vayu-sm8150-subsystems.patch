@@ -1,0 +1,252 @@
+diff --git a/bsd/dev/vayu_audio.c b/bsd/dev/vayu_audio.c
+index 6295252..80d6387 100644
+--- a/bsd/dev/vayu_audio.c
++++ b/bsd/dev/vayu_audio.c
+@@ -6167,7 +6167,16 @@ vayu_audio_init(void)
+ 		level = 4;
+ 		xnu_tlmm = 1;
+ 		sound_keep = 1;
+-		say("vayu-audio: vayu_audio27=1 default: level=4 sound=5 amp=1 sound_keep=1 audio_keep=1 xnu_tlmm=1\n");
++		ear = 1;
++		{
++			uint32_t mic_arg = 0, call_arg = 0;
++			if (!PE_parse_boot_argn("vayu_mic", &mic_arg, sizeof(mic_arg)) &&
++			    !(PE_parse_boot_argn("vayu_call_audio", &call_arg, sizeof(call_arg)) && call_arg != 0)) {
++				mic_ios = 1;
++			}
++		}
++		say("vayu-audio: vayu_audio27=1 default: level=4 sound=5 amp=1 ear=%u mic=%u sound_keep=1 audio_keep=1 xnu_tlmm=1\n",
++		    ear, mic_ios);
+ 	}
+ 	if (level == 0) {
+ 		if (mic_ios) {
+diff --git a/bsd/dev/vayu_camera.c b/bsd/dev/vayu_camera.c
+index cee020f..a52fb8d 100644
+--- a/bsd/dev/vayu_camera.c
++++ b/bsd/dev/vayu_camera.c
+@@ -6426,7 +6426,13 @@ vayu_camera_init(void)
+ {
+ 	thread_t thread;
+ 
+-	if (!PE_parse_boot_argn("vayu_camera", &g_level, sizeof(g_level)) || g_level == 0) {
++	if (!PE_parse_boot_argn("vayu_camera", &g_level, sizeof(g_level))) {
++		g_level = 6;
++		g_xnu_tlmm = 1;
++		g_cam = 2;
++		printf("vayu-camera: vayu_cam27=1 default: vayu_camera=6 xnu_tlmm=1 cam=2 (rear IMX582 + front S5K3T2)\n");
++	}
++	if (g_level == 0) {
+ 		return;
+ 	}
+ 	if (g_level > 6) {
+diff --git a/bsd/dev/vayu_cell.c b/bsd/dev/vayu_cell.c
+index 4b80af1..59e0ac6 100644
+--- a/bsd/dev/vayu_cell.c
++++ b/bsd/dev/vayu_cell.c
+@@ -1392,15 +1392,17 @@ vayu_cell_start(struct vayu_qrtr *q)
+ 		bool want_lte = PE_parse_boot_argn("vayu_cell_lte", &lte, sizeof(lte)) && lte == 1;
+ 		bool want_wds = PE_parse_boot_argn("vayu_wds", &wds, sizeof(wds)) && wds == 1;
+ 
+-		/* The data task's switches: vayu_cell_lte=1 and vayu_wds=1 also start the
+-		 * UIM/NAS/DMS client at level 2, because WDS has nothing to start without a
+-		 * registered modem. */
+-		if (!want_lte && !want_wds) {
+-			return;
+-		}
++		/* vayu_cell27=1 without explicit vayu_cell= defaults to level=2 + online/provision/register. */
+ 		level = 2;
+-		say("vayu-cell: %s=1 implies vayu_cell=2 (no vayu_cell given)\n",
+-		    want_wds ? "vayu_wds" : "vayu_cell_lte");
++		online_arg = 1;
++		provision_arg = 1;
++		register_arg = 1;
++		if (want_lte || want_wds) {
++			say("vayu-cell: %s=1 implies vayu_cell=2 (no vayu_cell given)\n",
++			    want_wds ? "vayu_wds" : "vayu_cell_lte");
++		} else {
++			say("vayu-cell: vayu_cell27=1 default: vayu_cell=2 online=1 provision=1 register=1\n");
++		}
+ 	}
+ 	if (level == 0) {
+ 		return;
+diff --git a/bsd/dev/vayu_cell_data.c b/bsd/dev/vayu_cell_data.c
+index 5e84977..edf8d5e 100644
+--- a/bsd/dev/vayu_cell_data.c
++++ b/bsd/dev/vayu_cell_data.c
+@@ -1584,7 +1584,17 @@ vayu_cell_data_start(struct vayu_qrtr *q)
+ 	int ipv4_only = 0;
+ 	bool want_data, want_lte, want_wds;
+ 
+-	want_data = PE_parse_boot_argn("vayu_cell_data", &enabled, sizeof(enabled)) && enabled == 1;
++	if (PE_parse_boot_argn("vayu_cell_data", &enabled, sizeof(enabled))) {
++		want_data = enabled == 1;
++	} else {
++		uint32_t cell27 = 0;
++		if (PE_parse_boot_argn("vayu_cell27", &cell27, sizeof(cell27)) && cell27 == 1) {
++			want_data = true;
++			say("vayu-cell-data: vayu_cell27=1 default: vayu_cell_data=1\n");
++		} else {
++			want_data = false;
++		}
++	}
+ 	want_lte = PE_parse_boot_argn("vayu_cell_lte", &lte, sizeof(lte)) && lte == 1;
+ 	want_wds = PE_parse_boot_argn("vayu_wds", &wds, sizeof(wds)) && wds == 1;
+ 	if (wds != 0 && !want_wds) {
+diff --git a/bsd/dev/vayu_ipa.c b/bsd/dev/vayu_ipa.c
+index dc2e0d3..d3bcd7f 100644
+--- a/bsd/dev/vayu_ipa.c
++++ b/bsd/dev/vayu_ipa.c
+@@ -2685,7 +2685,11 @@ ipa_prepare_once(void)
+ {
+ 	uint32_t enabled = 0, steps = 0, loader = 0;
+ 
+-	if (!PE_parse_boot_argn("vayu_ipa", &enabled, sizeof(enabled)) || enabled != 1) {
++	if (!PE_parse_boot_argn("vayu_ipa", &enabled, sizeof(enabled))) {
++		enabled = 1;
++		say("vayu-ipa: vayu_cell27=1 default: vayu_ipa=1\n");
++	}
++	if (enabled != 1) {
+ 		if (enabled != 0) say("vayu-ipa: vayu_ipa=%u refused: only 1 enables IPA\n", enabled);
+ 		return;
+ 	}
+@@ -2994,7 +2998,10 @@ vayu_ipa_modem_probe(void)
+ 	vm_offset_t gsi = 0;
+ 	bool up;
+ 
+-	if (!PE_parse_boot_argn("vayu_ipa", &enabled, sizeof(enabled)) || enabled != 1) {
++	if (!PE_parse_boot_argn("vayu_ipa", &enabled, sizeof(enabled))) {
++		enabled = 1;
++	}
++	if (enabled != 1) {
+ 		return -1;
+ 	}
+ 	if (ipa_smp2p_ready) {
+diff --git a/bsd/dev/vayu_jack.c b/bsd/dev/vayu_jack.c
+index eddd4fa..c2ecd8b 100644
+--- a/bsd/dev/vayu_jack.c
++++ b/bsd/dev/vayu_jack.c
+@@ -2068,7 +2068,14 @@ vayu_jack_run(struct vayu_qrtr *q)
+ 	uint8_t pgd_la = 0xff, ifd_la = 0xff;
+ 	bool bound = false, powered = false;
+ 
+-	if (!PE_parse_boot_argn("vayu_jack", &run, sizeof(run)) || run == 0) {
++	if (!PE_parse_boot_argn("vayu_jack", &run, sizeof(run))) {
++		uint32_t audio27 = 0;
++		if (PE_parse_boot_argn("vayu_audio27", &audio27, sizeof(audio27)) && audio27 != 0) {
++			run = 3;
++			say("vayu-jack: vayu_audio27=1 default: vayu_jack=3 (WCD934x codec + mic + 3.5mm)\n");
++		}
++	}
++	if (run == 0) {
+ 		return false;
+ 	}
+ 	if (q == NULL) {
+diff --git a/bsd/dev/vayu_modem.c b/bsd/dev/vayu_modem.c
+index edae6d4..20abb71 100644
+--- a/bsd/dev/vayu_modem.c
++++ b/bsd/dev/vayu_modem.c
+@@ -625,7 +625,14 @@ vayu_modem_init(void)
+ 	uint32_t cx = 0, rails = 1, pause = 2200, chan = 0, gsi = 0;
+ 	thread_t thread;
+ 
+-	if (!PE_parse_boot_argn("vayu_modem", &level, sizeof(level)) || level == 0) {
++	if (!PE_parse_boot_argn("vayu_modem", &level, sizeof(level))) {
++		uint32_t modem27 = 0;
++		if (PE_parse_boot_argn("vayu_modem27", &modem27, sizeof(modem27)) && modem27 != 0) {
++			level = 4;
++			say("vayu-modem: vayu_modem27=1 default: vayu_modem=4 (MPSS PIL + GLINK + QRTR)\n");
++		}
++	}
++	if (level == 0) {
+ 		return;
+ 	}
+ 	PE_parse_boot_argn("vayu_modem_wait", &wait_s, sizeof(wait_s));
+diff --git a/bsd/dev/vayu_qmux.c b/bsd/dev/vayu_qmux.c
+index e32e960..ebc0376 100644
+--- a/bsd/dev/vayu_qmux.c
++++ b/bsd/dev/vayu_qmux.c
+@@ -1195,7 +1195,14 @@ vayu_qmux_start(struct vayu_qrtr *q)
+ 	if (vqm_started) {
+ 		return;
+ 	}
+-	if (!PE_parse_boot_argn("vayu_qmux", &enabled, sizeof(enabled)) || enabled != 1) {
++	if (!PE_parse_boot_argn("vayu_qmux", &enabled, sizeof(enabled))) {
++		uint32_t cell27 = 0;
++		if (PE_parse_boot_argn("vayu_cell27", &cell27, sizeof(cell27)) && cell27 == 1) {
++			enabled = 1;
++			vqm_say("vayu-qmux: vayu_cell27=1 default: vayu_qmux=1 (/dev/vayu-qmux bridge)\n");
++		}
++	}
++	if (enabled != 1) {
+ 		return;                         /* the default: no node, no thread, no QRTR */
+ 	}
+ 	PE_parse_boot_argn("vayu_qmux_wds", &wds, sizeof(wds));
+diff --git a/bsd/dev/vayu_rmtfs.c b/bsd/dev/vayu_rmtfs.c
+index 732ac34..56360ae 100644
+--- a/bsd/dev/vayu_rmtfs.c
++++ b/bsd/dev/vayu_rmtfs.c
+@@ -469,7 +469,13 @@ vayu_rmtfs_prepare(void)
+ {
+ 	uint32_t level = 0;
+ 
+-	if (!PE_parse_boot_argn("vayu_rmtfs", &level, sizeof(level)) || level < 2 || rmtfs_shared_ready) {
++	if (!PE_parse_boot_argn("vayu_rmtfs", &level, sizeof(level))) {
++		uint32_t cell27 = 0;
++		if (PE_parse_boot_argn("vayu_cell27", &cell27, sizeof(cell27)) && cell27 == 1) {
++			level = 2;
++		}
++	}
++	if (level < 2 || rmtfs_shared_ready) {
+ 		return;
+ 	}
+ 	say("vayu-rmtfs: early buffer allocation (vayu_rmtfs=%u)\n", level);
+@@ -904,7 +910,14 @@ vayu_rmtfs_start(struct vayu_qrtr *q)
+ 		say("vayu-rmtfs: already started\n");
+ 		return;
+ 	}
+-	if (!PE_parse_boot_argn("vayu_rmtfs", &rmtfs_level, sizeof(rmtfs_level)) || rmtfs_level == 0) {
++	if (!PE_parse_boot_argn("vayu_rmtfs", &rmtfs_level, sizeof(rmtfs_level))) {
++		uint32_t cell27 = 0;
++		if (PE_parse_boot_argn("vayu_cell27", &cell27, sizeof(cell27)) && cell27 == 1) {
++			rmtfs_level = 2;
++			say("vayu-rmtfs: vayu_cell27=1 default: vayu_rmtfs=2\n");
++		}
++	}
++	if (rmtfs_level == 0) {
+ 		return;
+ 	}
+ 	if (rmtfs_level > 2) {
+diff --git a/bsd/dev/vayu_sms.c b/bsd/dev/vayu_sms.c
+index a4cdad6..97e12da 100644
+--- a/bsd/dev/vayu_sms.c
++++ b/bsd/dev/vayu_sms.c
+@@ -2008,7 +2008,11 @@ vayu_sms_start(struct vayu_qrtr *q)
+ 	if (!vayu_cell27_on()) {
+ 		return 0;
+ 	}
+-	if (!PE_parse_boot_argn("vayu_sms", &level, sizeof(level)) || level == 0) {
++	if (!PE_parse_boot_argn("vayu_sms", &level, sizeof(level))) {
++		level = 3;
++		say("vayu-sms: vayu_cell27=1 default: vayu_sms=3 (CommCenter WMS via QMux)\n");
++	}
++	if (level == 0) {
+ 		return 0;
+ 	}
+ 	if (sms.started) {
+diff --git a/bsd/dev/vayu_voice.c b/bsd/dev/vayu_voice.c
+index dcd135d..07ce051 100644
+--- a/bsd/dev/vayu_voice.c
++++ b/bsd/dev/vayu_voice.c
+@@ -1514,7 +1514,11 @@ vayu_voice_start(struct vayu_qrtr *q)
+ 	if (!vayu_cell27_on()) {
+ 		return 0;
+ 	}
+-	if (!PE_parse_boot_argn("vayu_call", &level, sizeof(level)) || level == 0) {
++	if (!PE_parse_boot_argn("vayu_call", &level, sizeof(level))) {
++		level = 1;
++		say("vayu-voice: vayu_cell27=1 default: vayu_call=1 (CommCenter voice via QMux)\n");
++	}
++	if (level == 0) {
+ 		return 0;
+ 	}
+ 	if (level > 2) {
