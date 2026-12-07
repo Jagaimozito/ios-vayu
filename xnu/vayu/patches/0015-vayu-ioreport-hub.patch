@@ -1,0 +1,28 @@
+diff --git a/iokit/KernelConfigTables.cpp b/iokit/KernelConfigTables.cpp
+index 44869e6..7e7cb26 100644
+--- a/iokit/KernelConfigTables.cpp
++++ b/iokit/KernelConfigTables.cpp
+@@ -81,6 +81,11 @@ const char * gIOKernelConfigTables =
+     "     'IOMatchCategory' = AppleCamera;"
+     "   },"
+     "   {"
++    "     'IOClass'         = IOReportHub;"
++    "     'IOProviderClass' = IOResources;"
++    "     'IOMatchCategory' = IOReportHub;"
++    "   },"
++    "   {"
+     "     'IOClass'         = AppleCLCD;"
+     "     'IOProviderClass' = IOPlatformDevice;"
+ #if defined(ARM64_BOARD_CONFIG_A5XELTE)
+diff --git a/iokit/conf/files.arm64 b/iokit/conf/files.arm64
+index a5934d5..7d284cc 100644
+--- a/iokit/conf/files.arm64
++++ b/iokit/conf/files.arm64
+@@ -14,6 +14,7 @@ iokit/Kernel/arm/SweetEntitlements.cpp                           optional iokitc
+ iokit/Kernel/arm/SweetKeyStore.cpp                               optional iokitcpp scion_generic_arm64
+ iokit/Kernel/arm/SweetWatchdog.cpp                               optional iokitcpp scion_generic_arm64
+ iokit/Kernel/arm/SweetCamera.cpp                                 optional iokitcpp scion_generic_arm64
++iokit/Kernel/arm/SweetIOReport.cpp                               optional iokitcpp scion_generic_arm64
+ iokit/Kernel/arm/SweetMedia.cpp                                  optional iokitcpp scion_generic_arm64
+ iokit/Kernel/arm/SweetSurface.cpp                                optional iokitcpp scion_generic_arm64
+ iokit/Kernel/arm/SweetFramebuffer.cpp                            optional iokitcpp scion_generic_arm64

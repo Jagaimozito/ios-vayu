@@ -970,7 +970,7 @@ static void notified(void *context,uint64_t value);
 // The block runs on the listener's dispatch queue (Metal's contract); the bridge's listener thread only forwards it there.
 - (void)notifyListener:(MTLSharedEventListener *)listener atValue:(uint64_t)value block:(MTLSharedEventNotificationBlock)block {
  if(!block)return;
- dispatch_queue_t queue=listener.dispatchQueue?:dispatch_get_global_queue(QOS_CLASS_DEFAULT,0);
+ dispatch_queue_t queue=listener.dispatchQueue?:dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE,0);
  NSArray *job=@[self,queue,[block copy]];
  if(!nmb_shared_event_notify(self.handle,value,notified,(__bridge_retained void *)job)) {
   (void)(__bridge_transfer NSArray *)(__bridge void *)job;
@@ -1860,7 +1860,7 @@ static void sweetEncodeTurns(NBCommandBuffer *commandBuffer) {
   [self refuse:[@"commit: " stringByAppendingString:lastError()]];
  }
  self.failedLocally=YES;gCommitFailures++;
- dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT,0),^{[self finish];});
+ dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE,0),^{[self finish];});
 }
 - (void)waitUntilCompleted {
  if(!self.committed)return;
@@ -1879,9 +1879,15 @@ static void sweetEncodeTurns(NBCommandBuffer *commandBuffer) {
  gTimeWaitScheduled.add(began);
 }
 @end
-static void scheduled(void *context) {[(__bridge NBCommandBuffer *)context didSchedule];}
+static void scheduled(void *context) {
+ static thread_local bool qosSet = false;
+ if (!qosSet) { pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0); qosSet = true; }
+ [(__bridge NBCommandBuffer *)context didSchedule];
+}
 // The runtime's completion: the command buffer's own reference, taken at commit, is given back here.
 static void completed(void *context) {
+ static thread_local bool qosSet = false;
+ if (!qosSet) { pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0); qosSet = true; }
  gCompleted++;
  NBCommandBuffer *commandBuffer=(__bridge_transfer NBCommandBuffer *)context;
  {
