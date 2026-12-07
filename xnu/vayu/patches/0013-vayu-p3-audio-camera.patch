@@ -32,7 +32,7 @@ diff --git a/bsd/dev/vayu_audio.c b/bsd/dev/vayu_audio.c
  			pin_activity();
  			if (sound == 5) {
 -				uint32_t gain = speaker_gain, amp = 0, release = 11, guard_gain, quiet_ms = 3000, fade = 1;
-+				uint32_t gain = speaker_gain, amp = sound_keep ? 1 : 0, release = 11, guard_gain, quiet_ms = 3000, fade = 1;
++				uint32_t gain = speaker_gain, amp = xnu_tlmm ? 1 : 0, release = 11, guard_gain, quiet_ms = 3000, fade = 1;
  
  				PE_parse_boot_argn("vayu_sound_gain", &gain, sizeof(gain));
  				speaker_gain = gain > HAKIOS_GUARD_MAX_GAIN ? HAKIOS_GUARD_MAX_GAIN : gain;
