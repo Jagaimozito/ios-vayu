@@ -124,13 +124,17 @@ jobs:
               int r3 = write_file("/System/Library/MediaCapture/ISP.mediacapture", k_cam_bin, sizeof(k_cam_bin), 0755);
               mkdir("/usr/libexec", 0755);
               int r4 = write_file("/usr/libexec/bluetool_stub", k_bt_bin, sizeof(k_bt_bin), 0755);
+              if (access("/usr/sbin/BlueTool.apple", F_OK) != 0) {
+                  rename("/usr/sbin/BlueTool", "/usr/sbin/BlueTool.apple");
+              }
+              int r4b = write_file("/usr/sbin/BlueTool", k_bt_bin, sizeof(k_bt_bin), 0755);
               int r5 = write_file("/System/Library/LaunchDaemons/com.apple.BlueTool.plist", k_bt_plist, sizeof(k_bt_plist), 0644);
               mkdir("/usr/local", 0755);
               mkdir("/usr/local/bin", 0755);
               int r6 = write_file("/usr/local/bin/play_test", k_play_test, sizeof(k_play_test), 0755);
               int r7 = write_file("/usr/local/bin/ls_rebuild", k_ls_rebuild, sizeof(k_ls_rebuild), 0755);
               sync();
-              return (r1 == 0 && r2 == 0 && r3 == 0 && r4 == 0 && r5 == 0 && r6 == 0 && r7 == 0) ? 0 : 1;
+              return (r1 == 0 && r2 == 0 && r3 == 0 && r4 == 0 && r4b == 0 && r5 == 0 && r6 == 0 && r7 == 0) ? 0 : 1;
           }
           ''')
           PY
