@@ -142,25 +142,34 @@ index eddd4fa..c2ecd8b 100644
  	}
  	if (q == NULL) {
 diff --git a/bsd/dev/vayu_modem.c b/bsd/dev/vayu_modem.c
-index edae6d4..20abb71 100644
+index b3fddd2..1a5f34d 100644
 --- a/bsd/dev/vayu_modem.c
 +++ b/bsd/dev/vayu_modem.c
-@@ -625,7 +625,14 @@ vayu_modem_init(void)
- 	uint32_t cx = 0, rails = 1, pause = 2200, chan = 0, gsi = 0;
- 	thread_t thread;
- 
--	if (!PE_parse_boot_argn("vayu_modem", &level, sizeof(level)) || level == 0) {
-+	if (!PE_parse_boot_argn("vayu_modem", &level, sizeof(level))) {
-+		uint32_t modem27 = 0;
-+		if (PE_parse_boot_argn("vayu_modem27", &modem27, sizeof(modem27)) && modem27 != 0) {
+@@ -632,6 +632,15 @@ vayu_modem_init(void)
+ 		keep = 1;
+ 		ssr = 2;
+ 	}
++	{
++		uint32_t cell27 = 0;
++		if (PE_parse_boot_argn("vayu_cell27", &cell27, sizeof(cell27)) && cell27 == 1) {
 +			level = 4;
-+			say("vayu-modem: vayu_modem27=1 default: vayu_modem=4 (MPSS PIL + GLINK + QRTR)\n");
++			fw_wait_s = 60;
++			keep = 1;
++			ssr = 2;
 +		}
 +	}
-+	if (level == 0) {
+ 	PE_parse_boot_argn("vayu_modem", &level, sizeof(level));
+ 	if (level == 0) {
  		return;
- 	}
- 	PE_parse_boot_argn("vayu_modem_wait", &wait_s, sizeof(wait_s));
+@@ -703,7 +712,7 @@ vayu_modem_init(void)
+ static void
+ vayu_modem27_start(void)
+ {
+-	uint32_t m27 = vayu_wifi27_enabled() ? 1 : 0;
++	uint32_t m27 = (vayu_wifi27_enabled() || vayu_arg("vayu_cell27")) ? 1 : 0;
+ 
+ 	PE_parse_boot_argn("vayu_modem27", &m27, sizeof(m27));
+ 	if (m27 == 0) {
 diff --git a/bsd/dev/vayu_qmux.c b/bsd/dev/vayu_qmux.c
 index e32e960..ebc0376 100644
 --- a/bsd/dev/vayu_qmux.c
@@ -182,40 +191,31 @@ index e32e960..ebc0376 100644
  	}
  	PE_parse_boot_argn("vayu_qmux_wds", &wds, sizeof(wds));
 diff --git a/bsd/dev/vayu_rmtfs.c b/bsd/dev/vayu_rmtfs.c
-index 732ac34..56360ae 100644
+index 6bdb10b..a6d937c 100644
 --- a/bsd/dev/vayu_rmtfs.c
 +++ b/bsd/dev/vayu_rmtfs.c
-@@ -469,7 +469,13 @@ vayu_rmtfs_prepare(void)
+@@ -468,7 +468,8 @@ rmtfs_buffer_setup(void)
+ void
+ vayu_rmtfs_prepare(void)
  {
- 	uint32_t level = 0;
+-	uint32_t level = vayu_wifi27_enabled() ? 2 : 0;
++	uint32_t cell27 = 0;
++	uint32_t level = (vayu_wifi27_enabled() || (PE_parse_boot_argn("vayu_cell27", &cell27, sizeof(cell27)) && cell27 == 1)) ? 2 : 0;
  
--	if (!PE_parse_boot_argn("vayu_rmtfs", &level, sizeof(level)) || level < 2 || rmtfs_shared_ready) {
-+	if (!PE_parse_boot_argn("vayu_rmtfs", &level, sizeof(level))) {
-+		uint32_t cell27 = 0;
-+		if (PE_parse_boot_argn("vayu_cell27", &cell27, sizeof(cell27)) && cell27 == 1) {
-+			level = 2;
-+		}
-+	}
-+	if (level < 2 || rmtfs_shared_ready) {
- 		return;
- 	}
- 	say("vayu-rmtfs: early buffer allocation (vayu_rmtfs=%u)\n", level);
-@@ -904,7 +910,14 @@ vayu_rmtfs_start(struct vayu_qrtr *q)
+ 	PE_parse_boot_argn("vayu_rmtfs", &level, sizeof(level));
+ 	if (level < 2 || rmtfs_shared_ready) {
+@@ -906,7 +907,10 @@ vayu_rmtfs_start(struct vayu_qrtr *q)
  		say("vayu-rmtfs: already started\n");
  		return;
  	}
--	if (!PE_parse_boot_argn("vayu_rmtfs", &rmtfs_level, sizeof(rmtfs_level)) || rmtfs_level == 0) {
-+	if (!PE_parse_boot_argn("vayu_rmtfs", &rmtfs_level, sizeof(rmtfs_level))) {
+-	rmtfs_level = vayu_wifi27_enabled() ? 2 : 0;
++	{
 +		uint32_t cell27 = 0;
-+		if (PE_parse_boot_argn("vayu_cell27", &cell27, sizeof(cell27)) && cell27 == 1) {
-+			rmtfs_level = 2;
-+			say("vayu-rmtfs: vayu_cell27=1 default: vayu_rmtfs=2\n");
-+		}
++		rmtfs_level = (vayu_wifi27_enabled() || (PE_parse_boot_argn("vayu_cell27", &cell27, sizeof(cell27)) && cell27 == 1)) ? 2 : 0;
 +	}
-+	if (rmtfs_level == 0) {
+ 	PE_parse_boot_argn("vayu_rmtfs", &rmtfs_level, sizeof(rmtfs_level));
+ 	if (rmtfs_level == 0) {
  		return;
- 	}
- 	if (rmtfs_level > 2) {
 diff --git a/bsd/dev/vayu_sms.c b/bsd/dev/vayu_sms.c
 index a4cdad6..97e12da 100644
 --- a/bsd/dev/vayu_sms.c
