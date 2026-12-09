@@ -1,0 +1,68 @@
+diff --git a/bsd/dev/hakios.apple80211.c b/bsd/dev/hakios.apple80211.c
+index 51cc347..acbf7bc 100644
+--- a/bsd/dev/hakios.apple80211.c
++++ b/bsd/dev/hakios.apple80211.c
+@@ -372,7 +372,7 @@ get(struct apple80211req *request)
+ 	switch (request->req_type) {
+ 	case 43:
+ 	case 44: {                              /* the driver's and the hardware's name: the text alone, in 256 bytes */
+-		static const char name[256] = "hakios: ath11k for the WCN6750";
++		static const char name[256] = "hakios: vayu WCN3990";
+ 
+ 		return give(request, name, sizeof(name));
+ 	}
+@@ -564,14 +564,51 @@ get(struct apple80211req *request)
+ 		error = state->phase != HAKIOS_STA_JOINED ? ENXIO : give(request, &value, sizeof(value));
+ 		break;
+ 	}
+-	case 2: {                               /* how it was joined: open system, then WPA2 with a passphrase */
++	case 2: {                               /* how it was joined: open system, and WPA2-PSK only when RSN IE is present */
+ 		struct {
+ 			uint32_t version, lower, upper, extended;
+-		} answer = { .version = 1, .lower = 1, .upper = 8 };
+-
++		} answer = { .version = 1, .lower = 1, .upper = 0 };
++		for (unsigned at = 0; at + 2 <= state->bss.elements_length &&
++		    at + 2 + state->bss.elements[at + 1] <= state->bss.elements_length;
++		    at += 2 + state->bss.elements[at + 1]) {
++			if (state->bss.elements[at] == 48) {
++				answer.upper = 8;       /* APPLE80211_AUTHTYPE_WPA2_PSK */
++				break;
++			}
++		}
+ 		error = state->phase != HAKIOS_STA_JOINED ? ENXIO : give(request, &answer, sizeof(answer));
+ 		break;
+ 	}
++	case 46: {                              /* RSN_IE: extract Element ID 48 (0x30) so iOS Settings recognizes WPA2-PSK */
++		struct {
++			uint32_t version;
++			uint16_t len;
++			uint8_t ie[257];
++		} answer;
++		bool found = false;
++
++		bzero(&answer, sizeof(answer));
++		answer.version = 1;
++		if (state->phase != HAKIOS_STA_JOINED) {
++			error = ENXIO;
++			break;
++		}
++		for (unsigned at = 0; at + 2 <= state->bss.elements_length &&
++		    at + 2 + state->bss.elements[at + 1] <= state->bss.elements_length;
++		    at += 2 + state->bss.elements[at + 1]) {
++			if (state->bss.elements[at] == 48) {
++				unsigned tlv_len = 2u + state->bss.elements[at + 1];
++				if (tlv_len <= sizeof(answer.ie)) {
++					answer.len = (uint16_t)tlv_len;
++					memcpy(answer.ie, &state->bss.elements[at], tlv_len);
++					found = true;
++				}
++				break;
++			}
++		}
++		error = found ? give(request, &answer, sizeof(answer)) : ENXIO;
++		break;
++	}
+ 	default:
+ 		error = EOPNOTSUPP;
+ 		break;

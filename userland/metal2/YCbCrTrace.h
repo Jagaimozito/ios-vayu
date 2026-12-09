@@ -5,7 +5,8 @@
 // cleaning and invalidating the surface's lines), said when the texture is made and when an encoder first binds a texture over
 // each surface: 12 lines of each a process, always on. A picture is in the surface where the luma's grid is lit and Cb Cr are not
 // 0; a black one reads Y 0 or 16 and Cb Cr 128. Reading only: nothing is written and no surface is held. NOT RUN ON A PHONE.
-static bool sweetYCbCrFormat(uint64_t f) {return (f>=500 && f<=510) || (f>=520 && f<=530) || (f>=540 && f<=545);}
+// Exclude fmt 542 (MTLPixelFormatRGB8_444_2P / _RB4 two-plane RGB widget snapshots) from YCbCr tracing.
+static bool sweetYCbCrFormat(uint64_t f) {return (f>=500 && f<=510) || (f>=520 && f<=530) || (f>=540 && f<=545 && f!=542);}
 static void sweetYCbCrSay(const char *what,uint64_t format,IOSurfaceRef surface,unsigned long plane) {
  char held[160]="not read (not two planes of 8 bits)";
  const OSType os=IOSurfaceGetPixelFormat(surface);
