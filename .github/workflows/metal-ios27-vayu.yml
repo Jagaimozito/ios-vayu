@@ -5,7 +5,7 @@ on:
     inputs:
       runner:
         description: GitHub Actions macOS runner label
-        default: "macos-15-intel"
+        default: "macos-15"
 
 concurrency:
   group: metal-ios27-vayu-${{ github.ref }}
@@ -13,12 +13,16 @@ concurrency:
 
 jobs:
   build:
-    runs-on: ${{ inputs.runner || 'macos-15-intel' }}
+    runs-on: ${{ inputs.runner || 'macos-15' }}
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
 
       - name: Install host deps, LLVM, Rust 1.98.0, and select Xcode
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+          HOMEBREW_NO_INSTALL_UPGRADE: "1"
+          HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: "1"
         run: |
           brew install bison flex ninja glslang llvm rustup
           XC=$(ls -d /Applications/Xcode_16*.app 2>/dev/null | sort -V | tail -1 || true)
