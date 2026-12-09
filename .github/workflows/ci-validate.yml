@@ -1,0 +1,31 @@
+name: ci-validate
+
+on:
+  push:
+    branches: [ios27]
+  pull_request:
+    branches: [ios27]
+  workflow_dispatch:
+
+concurrency:
+  group: ci-validate-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Validate patches, scripts, plists, and SoC args
+        run: python3 tools/validate-repo.py --verbose
+
+      - name: Validate all vayu boot-arg profiles (<= 607 bytes)
+        run: |
+          python3 tools/pack-vayu-boot.py --dry-run --profile minimal
+          python3 tools/pack-vayu-boot.py --dry-run --profile safe
+          python3 tools/pack-vayu-boot.py --dry-run --profile full
+
+      - name: Test Rust vayutool
+        run: cargo test --manifest-path tools/vayutool/Cargo.toml

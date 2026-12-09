@@ -9,6 +9,16 @@ recovery/
 .env.*
 cli.mjs
 TRACKER_QUEUE.md
+# proprietary vendor firmware & Apple artifacts (never commit)
+*.ipsw
+*.dmg
+*.payload
+*.img
+*.tab
+*.mdt
+*.b[0-9][0-9]
+*.tlv
+com.qti.sensormodule*.bin
 # third-party/Apple sources fetched for reading
 research/
 shim/out/
