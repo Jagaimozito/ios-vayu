@@ -210,11 +210,13 @@ static void vayu_bt_qup_setup(const char *cmdline)
 	uint32_t vote, halt;
 	unsigned i;
 
-	/* Audio QUAT_MI2S pins (GPIO 137-140 in TLMM_SOUTH, func 1 = qua_mi2s) */
+	/* Audio QUAT_MI2S pins (GPIO 137-140 in TLMM_SOUTH, func 1 = qua_mi2s)
+	 * + WCD934x codec active-low reset (GPIO 143 in TLMM_SOUTH, drive high). */
 	if (nvt_has_word(cmdline, "vayu_audio27=1")) {
 		for (i = 137; i <= 140; i++)
 			nvt_pin_set(NVT_TLMM_SOUTH, i, 1, 0, 8, 0, 0);
-		con_str("AUD", "qua_mi2s gpio137-140 muxed");
+		nvt_pin_set(NVT_TLMM_SOUTH, 143, 0, 0, 2, 1, 1);
+		con_str("AUD", "qua_mi2s gpio137-140 + wcd rst gpio143 high");
 	}
 
 	if (!nvt_has_word(cmdline, "vayu_bt27=1"))

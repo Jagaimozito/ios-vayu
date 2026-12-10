@@ -1,0 +1,16 @@
+diff --git a/bsd/dev/vayu_bt.c b/bsd/dev/vayu_bt.c
+index 70c4856..d040601 100644
+--- a/bsd/dev/vayu_bt.c
++++ b/bsd/dev/vayu_bt.c
+@@ -5910,7 +5910,10 @@ vayu_bt_init(void)
+ 		g_lelegacy_enabled = true;
+ 		g_randaddr_mode = 1;
+ 		g_vsc_mode = 1;
+-		printf("vayu-bt: vayu_bt27=1 default: level=9 lelegacy=1 randaddr=1 vsc=1\n");
++		g_dt = true;
++		g_skywalk = true;
++		g_dup_bytes = 16;
++		printf("vayu-bt: vayu_bt27=1 default: level=9 lelegacy=1 randaddr=1 vsc=1 dt=1 skywalk=1 dup=16\n");
+ 	}
+ 	if (level == 0) {
+ 		return;
