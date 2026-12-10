@@ -16,7 +16,23 @@
 - Also references `nomorecoolnicknames/hackios-xnu-kernel-vayu` (`vayu` hardware/iOS 27 kernel line), `Scion-Project/xnu`, `Scion-Project/scion-kernel`, `UniXNU/AdrenoMetal`, and `akshaynexus/iOSPlus10`.
 
 ## Current Milestone & Next Concrete Action
-- **Phase 3 — Real Integration, Root-Cause Crash Forensics, Cross-Artifact Compatibility & P7 Image (2026-12-09, Metal CI `#48436659664` on `macos-15`, XNU CI `#48427910702`, HAL CI `#47936345111`):**
+- **Phase 4 — ARM64/WebKit Forensics, Controlled `JSC_useJIT=0` Test & Read-Only Diagnostic Pack (2026-12-09, commits `2f7dfaf`, `587e7f2`, `ci-validate` `#48443477459`):**
+  - **Static ARMv8.2-A ISA Audit (`tools/vayu-diag.py scan-isa`):** Scanned 10.5M+ instructions across all 10 compiled `ios-vayu` binaries (XNU `p6`, Metal `p5`, HAL `p4`); **10/10 CLEAN** (`subtype=0`, `0` trapping ARMv8.3+ instructions).
+  - **Root-Cause SIGILL Signatures in Apple Userland (`tools/vayu-diag.py analyze-log`):**
+    - `139× com.apple.WebKit` (`sig=4`, `sub=0xd65f0fff`): **`RETAB`** (ARMv8.3 PAC) emitted by JavaScriptCore runtime JIT (`pc 0x83c5480c4`).
+    - `3× HeuristicInterpreter` (`sig=4`, `sub=0x1e7e000a`): **`FJCVTZS W10, D0`** (ARMv8.3 JS float-to-int).
+    - No kernel PAC/RETAB emulation, AMFI edits, or generic signing bypasses added. P6 and P7 preserved untouched.
+  - **Controlled Reversible `JSC_useJIT=0` Test (`tools/webkit-nojit-test.py`):**
+    - Live apply (SSH root, zero disk writes): `launchctl setenv JSC_useJIT 0; launchctl setenv JSC_useDFGJIT 0; launchctl setenv JSC_useFTLJIT 0; killall -9 com.apple.WebKit.WebContent MobileSafari`
+    - Live revert: `launchctl unsetenv JSC_useJIT; launchctl unsetenv JSC_useDFGJIT; launchctl unsetenv JSC_useFTLJIT; killall -9 com.apple.WebKit.WebContent MobileSafari`
+    - Offline `launchd.plist` mode (`apply`/`status`/`revert` with `.nojit.bak` byte-for-byte restore) validated on a copy of `dumps/p4_stage/lp.bin`.
+  - **Read-Only Collection & Comparison (`tools/collect-vayu-diag.sh` + `tools/vayu-diag.py compare-logs`):**
+    - Collects full `klog` (passphrases redacted), `launchctl getenv`, Wi-Fi (`apple80211`/`wifid`), Bluetooth (`vayu-bt`/`bluetool_stub`/`bluetoothd`), Audio (`vayu-audio`/`vayu-jack`/`vayu-mic`/`mediaserverd`), Camera/MobileGestalt, and `/Applications` + read-only `ls_rebuild --check` into `/tmp/vayu-diag/`.
+    - Compare baseline vs test logs via `python3 tools/vayu-diag.py compare-logs dumps/klog_v7/klog.txt <klog_nojit.txt>`.
+  - **Physical Hardware Status (6 open items under active diagnosis):** Wi-Fi still shows Unsecured Network, Bluetooth non-functional, Microphone cancels at 0 s in Voice Memos, Home widgets black/loading (Metal `p5` not yet staged), Camera app missing + flash unavailable, Safari in reload loop (`RETAB 0xd65f0fff`).
+  - **Next concrete action:** Run `tools/collect-vayu-diag.sh` (read-only) before and after live `JSC_useJIT=0`, pull `/tmp/vayu-diag/` to host, and run `tools/vayu-diag.py compare-logs` + inspect Wi-Fi/BT/Audio/Camera logs from the live P7 boot.
+
+- **Previous — Phase 3 Real Integration, Root-Cause Crash Forensics, Cross-Artifact Compatibility & P7 Image (2026-12-09, Metal CI `#48436659664` on `macos-15`, XNU CI `#48427910702`, HAL CI `#47936345111`):**
   - **Metal Rebuild (`#48436659664`, 17m08s on `macos-15` ARM64, Rust cache now populated):** Built `dumps/metal-ios27-vayu-p5/HakiosMetal.bundle` (`HakiosMetal` `16,364,000` B + `libvulkan_freedreno.dylib` `17,276,816` B + `m2vtest` `15,190,080` B) including BOTH `QOS_CLASS_USER_INTERACTIVE` (`NativeBridgeMetalFrontend.mm`) and `fmt 542` (`_RB4` widget surface) exclusion (`YCbCrTrace.h`).
   - **Root-Cause Userland Crash Forensics (from real hardware `klog_v7/klog.txt` & `klog_p3b.txt`):**
     - **`WebKit.WebContent` (`139×`) & `HeuristicInterpreter` (`SIGILL`, `sig 4`, `ns 2 code 0x4`):** Pinpointed exact crashing instruction **`0xd65f0fff` (`RETAB` — ARMv8.3 Pointer Authentication Return with Key B)** inside JSC's runtime JIT pool (`pc 0x83c5480c4`). Snapdragon 860 is ARMv8.2-A (no PAC); requires either emulating `RETAA`/`RETAB` in XNU's `sleh_undef` or disabling JSC JIT (`JSC_useJIT=0`).
