@@ -29,13 +29,81 @@ try:
 except Exception:
     adt_mod = None
 
-# Mach-O 64-bit little-endian magic & CPU_TYPE_ARM64
+# Mach-O 64-bit little-endian magic, load commands & CPU_TYPE_ARM64
 MH_MAGIC_64 = 0xFEEDFACF
-FAT_MAGIC = 0xCAFEBABE
-FAT_CIGAM = 0xBEBAFECA
+LC_SEGMENT_64 = 0x19
 CPU_TYPE_ARM64 = 0x0100000C
 CPU_SUBTYPE_ARM64_ALL = 0
 CPU_SUBTYPE_ARM64E = 2
+
+KNOWN_FAULT_OPCODES = {
+    0xD65F0FFF: "RETAB (ARMv8.3 PAC — traps SIGILL on ARMv8.2-A)",
+    0xD65F0BFF: "RETAA (ARMv8.3 PAC — traps SIGILL on ARMv8.2-A)",
+}
+
+
+def classify_arm83_trapping(insn: int) -> str | None:
+    """Return mnemonic if insn is a non-HINT ARMv8.3+ instruction that traps SIGILL on ARMv8.2-A (SM8150)."""
+    if insn == 0xD65F0BFF:
+        return "RETAA"
+    if insn == 0xD65F0FFF:
+        return "RETAB"
+    if (insn & 0xFFFFFC1F) in (0xD61F081F, 0xD61F0C1F, 0xD63F081F, 0xD63F0C1F):
+        return "BRAAZ/BLRAAZ"
+    if (insn & 0xFFFFFC00) in (0xD71F0800, 0xD71F0C00, 0xD73F0800, 0xD73F0C00):
+        return "BRAA/BLRAA"
+    if (insn & 0xFFFFC000) == 0xDAC10000:
+        # Data-processing 1-source PACIA/PACIB/PACDA/PACDB/AUTIA/AUTIB/AUTDA/AUTDB/XPACI/XPACD
+        op2 = (insn >> 10) & 0x3F
+        if op2 in (0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17):
+            return "PAC/AUT/XPAC"
+    if (insn & 0xFFFFFC00) == 0x1E7E0000:
+        return "FJCVTZS"
+    return None
+
+
+def scan_macho_text_isa(path: Path) -> dict:
+    data = path.read_bytes()
+    if len(data) < 32 or struct.unpack_from("<I", data, 0)[0] != MH_MAGIC_64:
+        return {"error": "not a 64-bit Mach-O"}
+    cputype, cpusub, _, ncmds, sizeofcmds, _ = struct.unpack_from("<IIIIII", data, 4)
+    off = 32
+    text_ranges = []
+    for _ in range(ncmds):
+        if off + 8 > len(data):
+            break
+        cmd, cmdsize = struct.unpack_from("<II", data, off)
+        if cmd == LC_SEGMENT_64 and cmdsize >= 72:
+            segname = data[off + 8 : off + 24].split(b"\x00", 1)[0].decode("ascii", "replace")
+            nsects = struct.unpack_from("<I", data, off + 64)[0]
+            soff = off + 72
+            for _ in range(nsects):
+                if soff + 80 > off + cmdsize:
+                    break
+                sectname = data[soff : soff + 16].split(b"\x00", 1)[0].decode("ascii", "replace")
+                size = struct.unpack_from("<Q", data, soff + 40)[0]
+                fileoff = struct.unpack_from("<I", data, soff + 48)[0]
+                if sectname in ("__text", "__stubs", "__auth_stubs") and fileoff + size <= len(data):
+                    text_ranges.append((f"{segname},{sectname}", fileoff, size))
+                soff += 80
+        off += cmdsize
+
+    counts = Counter()
+    total_insns = 0
+    for _, foff, sz in text_ranges:
+        n = sz // 4
+        total_insns += n
+        for (insn,) in struct.iter_unpack("<I", data[foff : foff + n * 4]):
+            kind = classify_arm83_trapping(insn)
+            if kind is not None:
+                counts[kind] += 1
+    return {
+        "cputype": cputype,
+        "cpusubtype": cpusub & 0x00FFFFFF,
+        "sections": [r[0] for r in text_ranges],
+        "total_insns": total_insns,
+        "trapping": dict(counts),
+    }
 
 EXPECTED_KERNEL_SYMBOLS = [
     "hakios: vayu WCN3990",
@@ -227,12 +295,22 @@ def cmd_analyze_log(args) -> int:
     lines = text.splitlines()
 
     panics = [redact_sensitive(l) for l in lines if "panic(" in l or "Panic " in l]
-    crash_procs = Counter()
+    crash_groups = Counter()
     crash_reasons = Counter()
     for l in lines:
-        m = re.match(r".*CRASH\s+([^\[\s]+).*sig\s+(\d+)", l)
+        m = re.match(r".*CRASH\s+([^\[\s]+).*sig\s+(\d+)\s+code\s+(\S+)\s+sub\s+(\S+)", l)
         if m:
-            crash_procs[f"{m.group(1)} (sig {m.group(2)})"] += 1
+            proc, sig, code, sub = m.group(1), m.group(2), m.group(3), m.group(4)
+            note = ""
+            try:
+                val = int(sub, 16)
+                if val in KNOWN_FAULT_OPCODES:
+                    note = f" [{KNOWN_FAULT_OPCODES[val]}]"
+                elif (val & 0xFFFFFC00) == 0x1E7E0000:
+                    note = " [FJCVTZS (ARMv8.3 JS float-to-int — traps SIGILL on ARMv8.2-A)]"
+            except ValueError:
+                pass
+            crash_groups[f"{proc} sig={sig} code={code} sub={sub}{note}"] += 1
         m2 = re.match(r".*CRASH\s+([^\[\s]+)\s+reason\s+(.+)", l)
         if m2:
             crash_reasons[f"{m2.group(1)}: {m2.group(2)[:60]}"] += 1
@@ -251,8 +329,8 @@ def cmd_analyze_log(args) -> int:
     ]
     for k, v in sub_counts.items():
         out_lines.append(f"- `{k}`: {v} lines")
-    out_lines += ["", "## Top Crash Signals"]
-    for k, v in crash_procs.most_common(12):
+    out_lines += ["", "## Top Crash Signatures (Process + Signal + Fault Opcode)"]
+    for k, v in crash_groups.most_common(12):
         out_lines.append(f"- {v}x `{k}`")
     out_lines += ["", "## Top Crash Reasons"]
     for k, v in crash_reasons.most_common(12):
@@ -282,6 +360,37 @@ def cmd_collect_adb(args) -> int:
     return 0
 
 
+def cmd_scan_isa(args) -> int:
+    targets = []
+    for raw in args.paths:
+        p = Path(raw)
+        if p.is_file():
+            targets.append(p)
+        elif p.is_dir():
+            for f in sorted(p.rglob("*")):
+                if f.is_file() and f.stat().st_size >= 32:
+                    if struct.unpack_from("<I", f.read_bytes()[:4], 0)[0] == MH_MAGIC_64:
+                        targets.append(f)
+    if not targets:
+        print("No Mach-O 64-bit binaries found.")
+        return 1
+    bad = 0
+    print("=== ARMv8.2-A Compatibility Scan (Non-HINT ARMv8.3+ PAC / FJCVTZS) ===")
+    for t in targets:
+        res = scan_macho_text_isa(t)
+        if "error" in res:
+            print(f"[SKIP] {t}: {res['error']}")
+            continue
+        trap = res["trapping"]
+        sub = res["cpusubtype"]
+        clean = (sub != CPU_SUBTYPE_ARM64E) and (len(trap) == 0)
+        if not clean:
+            bad += 1
+        tag = "CLEAN" if clean else "WARN "
+        print(f"[{tag}] {t} — subtype={sub}, insns={res['total_insns']:,}, trapping={trap if trap else '0'}")
+    return 0 if bad == 0 else 1
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="ios-vayu automated diagnostic and compatibility tool.")
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -292,6 +401,9 @@ def main() -> int:
     v.add_argument("--hal-dir", default="dumps/hal-p4")
     v.add_argument("--adt", default="dumps/adt-vayu-p4.bin")
     v.add_argument("--bootimg", default="dumps/vayu-ios27-p7-boot.img")
+
+    s = sub.add_parser("scan-isa", help="Scan Mach-O binaries for non-HINT ARMv8.3+ trapping instructions (RETAA/RETAB/PAC/FJCVTZS)")
+    s.add_argument("paths", nargs="+")
 
     c = sub.add_parser("compare-builds", help="Compare two Android boot images")
     c.add_argument("img_a")
@@ -307,6 +419,8 @@ def main() -> int:
     args = ap.parse_args()
     if args.cmd == "verify-artifacts":
         return cmd_verify_artifacts(args)
+    if args.cmd == "scan-isa":
+        return cmd_scan_isa(args)
     if args.cmd == "compare-builds":
         return cmd_compare_builds(args)
     if args.cmd == "analyze-log":
