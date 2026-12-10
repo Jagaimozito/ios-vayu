@@ -16,7 +16,21 @@
 - Also references `nomorecoolnicknames/hackios-xnu-kernel-vayu` (`vayu` hardware/iOS 27 kernel line), `Scion-Project/xnu`, `Scion-Project/scion-kernel`, `UniXNU/AdrenoMetal`, and `akshaynexus/iOSPlus10`.
 
 ## Current Milestone & Next Concrete Action
-- **Phase 4 — ARM64/WebKit Forensics, Controlled `JSC_useJIT=0` Test & Read-Only Diagnostic Pack (2026-12-09, commits `2f7dfaf`, `587e7f2`, `ci-validate` `#48443477459`):**
+- **Phase 4B — Hardware Log Forensics Fixes & Reproducible P8 Boot Image (2026-12-09, commit `796ad1a`, `ci-validate` `#48446011753`, XNU CI `#48449197685` on `macos-26` ARM64 in 11m43s):**
+  - **Real Hardware Log Root Causes Pulled Read-Only from `/dev/block/sda32` (`dumps/p7_ro_diag/vayu-klog-full.txt`, `2,100,810` B, 27,356 lines, zero device writes):**
+    - **Microphone (`vayu-jack` / WCD934x codec):** Held in reset (`gpio143 cfg 0x1: input, in 0 out 0` → `FAILED: the codec is held in reset`). Fixed in `shim/loader.c` under `vayu_audio27=1` by driving **GPIO 143** (`NVT_TLMM_SOUTH`) output HIGH (`func=0, pull=0, 2 mA, oe=1, val=1`) and rebuilt `shim/out/Image` (`3,485,776` B, `"qua_mi2s gpio137-140 + wcd rst gpio143 high"` verified).
+    - **Bluetooth (`vayu-bt` / `bluetoothd` respawn loop):** `vayu-bt` reached `done (reached step 9 of 9)` (`crbtfw21.tlv` + `crnv21.bin` loaded), but `vayu_bt_dt=0` and `vayu_bt_skywalk=0` defaulted off so stock `bluetoothd` (without `BT_HCI_TRANSPORT`) looped without reaching `bluetool_stub` or opening the H4BC Skywalk channel. Added **`xnu/vayu/patches/0017-vayu-bt-dt-skywalk-defaults.patch`** setting `g_dt = true`, `g_skywalk = true`, and `g_dup_bytes = 16` (`0xfce2/0x36` 15 s VSC stall fix) by default under `vayu_bt27=1` (all still overridable via boot-args).
+    - **Cumulative P8 Kernel Contents (`dumps/xnu-ios27-vayu-p8/mach.development.vayu`, `23,179,112` B, SHA-256 `eabc3fdb8e5fd152...`):** Includes patches `0001-0017` (`IOReportHub` `0015` + Wi-Fi WPA2 RSN IE `0016` + BT `dt=1 skywalk=1 dup=16` `0017` + 4-subsystem defaults `0014` + `AppleCamera` `0013`), `scan-isa` **CLEAN** (`subtype=0`, `2,796,388` insns, `0` trapping ARMv8.3+ insns).
+    - **Runner note:** `macos-15` hit a 15-minute GitHub Actions queue timeout (`#48446009504`), while `macos-26` (Apple Silicon GA) picked up `#48449197685` in 3 s and completed in 11m43s.
+  - **Reproducible P8 Boot Image (P6 & P7 preserved untouched):**
+    - `dumps/vayu-ios27-p8-boot.img` (`27,279,360` B, `cmdline_len=593/607`, `dumps/adt-vayu-p4.bin`, SHA-256 `3b2c0d9da1fbb5610d828a52dd3323422514d7843405e9ce51a42e4d162b8899`).
+    - `tools/vayu-diag.py verify-artifacts` **12/12 PASS** across XNU P8, Metal P5, HAL P4, ADT P4, and Boot P8.
+  - **Next concrete actions (physical hardware testing):**
+    1. On the phone in OrangeFox Recovery, tap **Reboot → Bootloader** manually (never run `adb reboot bootloader` from OrangeFox) and boot temporarily with `fastboot boot dumps\vayu-ios27-p8-boot.img`.
+    2. Verify on real hardware: Wi-Fi WPA2 security badge (`0016`), `IOReportHub` (`0015`), Bluetooth (`0017` `dt=1 skywalk=1 dup=16` + `/usr/sbin/BlueTool`), and Microphone / Voice Memos (`GPIO 143` WCD934x reset released).
+    3. Still pending user-authorized `/dev/block/sda32` staging: `dumps/metal-ios27-vayu-p5/HakiosMetal.bundle` (`fmt 542` widget fix + QoS `USER_INTERACTIVE`), `JSC_useJIT=0` live Safari test (`tools/webkit-nojit-test.py`), Camera `MobileGestalt` + `ls_rebuild` + `/fw/camera-*.tab`, and Cellular `ipa_fws.*` + `CommCenter`.
+
+- **Previous — Phase 4 — ARM64/WebKit Forensics, Controlled `JSC_useJIT=0` Test & Read-Only Diagnostic Pack (2026-12-09, commits `2f7dfaf`, `587e7f2`, `2477b9d`, `ci-validate` `#48444090396`):**
   - **Static ARMv8.2-A ISA Audit (`tools/vayu-diag.py scan-isa`):** Scanned 10.5M+ instructions across all 10 compiled `ios-vayu` binaries (XNU `p6`, Metal `p5`, HAL `p4`); **10/10 CLEAN** (`subtype=0`, `0` trapping ARMv8.3+ instructions).
   - **Root-Cause SIGILL Signatures in Apple Userland (`tools/vayu-diag.py analyze-log`):**
     - `139× com.apple.WebKit` (`sig=4`, `sub=0xd65f0fff`): **`RETAB`** (ARMv8.3 PAC) emitted by JavaScriptCore runtime JIT (`pc 0x83c5480c4`).
