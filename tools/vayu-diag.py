@@ -347,6 +347,46 @@ def cmd_analyze_log(args) -> int:
     return 0
 
 
+def parse_crash_signatures(path: Path) -> Counter:
+    counts = Counter()
+    for l in path.read_text(encoding="utf-8", errors="ignore").splitlines():
+        m = re.match(r".*CRASH\s+([^\[\s]+).*sig\s+(\d+)\s+code\s+(\S+)\s+sub\s+(\S+)", l)
+        if not m:
+            continue
+        proc, sig, code, sub = m.group(1), m.group(2), m.group(3), m.group(4)
+        note = ""
+        try:
+            val = int(sub, 16)
+            if val in KNOWN_FAULT_OPCODES:
+                note = f" [{KNOWN_FAULT_OPCODES[val]}]"
+            elif (val & 0xFFFFFC00) == 0x1E7E0000:
+                note = " [FJCVTZS (ARMv8.3 JS float-to-int — traps SIGILL on ARMv8.2-A)]"
+        except ValueError:
+            pass
+        counts[f"{proc} sig={sig} code={code} sub={sub}{note}"] += 1
+    return counts
+
+
+def cmd_compare_logs(args) -> int:
+    pa, pb = Path(args.baseline_log), Path(args.test_log)
+    for p in (pa, pb):
+        if not p.is_file():
+            print(f"ERROR: log file not found: {p}", file=sys.stderr)
+            return 1
+    ca, cb = parse_crash_signatures(pa), parse_crash_signatures(pb)
+    all_keys = sorted(set(ca) | set(cb), key=lambda k: -(ca[k] + cb[k]))
+    print(f"# Crash Comparison: {pa.name} -> {pb.name}")
+    print(f"- Total crash events: baseline={sum(ca.values())} -> test={sum(cb.values())} (delta {sum(cb.values()) - sum(ca.values()):+d})")
+    if not all_keys:
+        print("- No crash signatures in either log.")
+        return 0
+    for k in all_keys:
+        a, b = ca[k], cb[k]
+        tag = "RESOLVED" if (a > 0 and b == 0) else ("NEW" if (a == 0 and b > 0) else f"{b - a:+d}")
+        print(f"- [{tag}] {a} -> {b}: `{k}`")
+    return 0
+
+
 def cmd_collect_adb(args) -> int:
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -413,6 +453,10 @@ def main() -> int:
     a.add_argument("log_file")
     a.add_argument("--out", default="")
 
+    cl = sub.add_parser("compare-logs", help="Compare crash signatures between baseline and test logs (e.g. JSC_useJIT=0)")
+    cl.add_argument("baseline_log")
+    cl.add_argument("test_log")
+
     d = sub.add_parser("collect-adb", help="Collect read-only ADB environment snapshot")
     d.add_argument("--out-dir", default="dumps/adb_diag")
 
@@ -425,6 +469,8 @@ def main() -> int:
         return cmd_compare_builds(args)
     if args.cmd == "analyze-log":
         return cmd_analyze_log(args)
+    if args.cmd == "compare-logs":
+        return cmd_compare_logs(args)
     if args.cmd == "collect-adb":
         return cmd_collect_adb(args)
     return 1
